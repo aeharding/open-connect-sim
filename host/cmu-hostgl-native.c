@@ -117,6 +117,14 @@ typedef char GLchar;
 #define GL_ACTIVE_TEXTURE 0x84E0
 #define GL_TEXTURE_BINDING_2D 0x8069
 #define GL_VIEWPORT       0x0BA2
+#define GL_COLOR_WRITEMASK 0x0C23
+#define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
+#define GL_VERTEX_ATTRIB_ARRAY_SIZE 0x8623
+#define GL_VERTEX_ATTRIB_ARRAY_STRIDE 0x8624
+#define GL_VERTEX_ATTRIB_ARRAY_TYPE 0x8625
+#define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED 0x886A
+#define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
+#define GL_VERTEX_ATTRIB_ARRAY_POINTER 0x8645
 
 /* GL function table */
 typedef struct {
@@ -202,8 +210,11 @@ typedef struct {
     void (*Flush)(void);
     void (*Finish)(void);
     GLenum (*GetError)(void);
+    void (*GetBooleanv)(GLenum, GLboolean *);
     void (*GetIntegerv)(GLenum, GLint *);
     void (*GetFloatv)(GLenum, GLfloat *);
+    void (*GetVertexAttribiv)(GLuint, GLenum, GLint *);
+    void (*GetVertexAttribPointerv)(GLuint, GLenum, void **);
     const GLubyte *(*GetString)(GLenum);
     void (*GetShaderiv)(GLuint, GLenum, GLint *);
     void (*GetShaderInfoLog)(GLuint, GLsizei, GLsizei *, GLchar *);
@@ -706,7 +717,9 @@ static void present_to_window(void)
     GLint prev_fbo = 0, prev_prog = 0, prev_vbo = 0, prev_act = GL_TEXTURE0, prev_tex = 0;
     GLint prev_vp[4] = {0, 0, g_fb_w, g_fb_h};
     GLfloat prev_cc[4] = {0.f, 0.f, 0.f, 0.f};
+    GLboolean prev_cm[4] = {1, 1, 1, 1};
     if (G.GetFloatv) G.GetFloatv(0x0C22 /* GL_COLOR_CLEAR_VALUE */, prev_cc);
+    if (G.GetBooleanv) G.GetBooleanv(GL_COLOR_WRITEMASK, prev_cm);
     G.GetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
     G.GetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
     G.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
@@ -722,6 +735,7 @@ static void present_to_window(void)
     GLboolean had_cull    = G.IsEnabled(GL_CULL_FACE);
 
     G.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (G.ColorMask) G.ColorMask(1, 1, 1, 1);
     if (had_scissor) G.Disable(GL_SCISSOR_TEST);
     if (had_depth)   G.Disable(GL_DEPTH_TEST);
     if (had_stencil) G.Disable(GL_STENCIL_TEST);
@@ -734,26 +748,52 @@ static void present_to_window(void)
 
     int vx, vy, vw, vh;
     compute_letterbox(&vx, &vy, &vw, &vh);
-    if (G.BlitFramebuffer) {
-        G.BindFramebuffer(GL_READ_FRAMEBUFFER, g_target_fbo);
-        G.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        G.BlitFramebuffer(0, 0, g_fb_w, g_fb_h, vx, vy, vx + vw, vy + vh,
-                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    } else if (g_blit_prog) {
+    if (g_blit_prog && g_blit_pos_loc >= 0) {
+        GLuint loc = (GLuint)g_blit_pos_loc;
+        GLint prev_va_en = 0, prev_va_size = 4, prev_va_type = GL_FLOAT;
+        GLint prev_va_norm = 0, prev_va_stride = 0, prev_va_buf = 0;
+        void *prev_va_ptr = NULL;
+        if (G.GetVertexAttribiv) {
+            G.GetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_va_en);
+            G.GetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &prev_va_size);
+            G.GetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &prev_va_type);
+            G.GetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &prev_va_norm);
+            G.GetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &prev_va_stride);
+            G.GetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &prev_va_buf);
+        }
+        if (G.GetVertexAttribPointerv) {
+            G.GetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &prev_va_ptr);
+        }
+
         G.Viewport(vx, vy, vw, vh);
         G.UseProgram(g_blit_prog);
         G.BindTexture(GL_TEXTURE_2D, g_target_tex);
         G.Uniform1iv(g_blit_tex_loc, 1, &(GLint){0});
         G.BindBuffer(GL_ARRAY_BUFFER, g_blit_vbo);
-        G.EnableVertexAttribArray((GLuint)g_blit_pos_loc);
-        G.VertexAttribPointer((GLuint)g_blit_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+        G.EnableVertexAttribArray(loc);
+        G.VertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
         G.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        G.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_va_buf);
+        if (prev_va_size >= 1 && prev_va_size <= 4 && prev_va_type != 0) {
+            G.VertexAttribPointer(loc, prev_va_size, (GLenum)prev_va_type,
+                                  prev_va_norm ? GL_TRUE : GL_FALSE, prev_va_stride, prev_va_ptr);
+        }
+        if (!prev_va_en && G.DisableVertexAttribArray) {
+            G.DisableVertexAttribArray(loc);
+        }
+    } else if (G.BlitFramebuffer) {
+        G.BindFramebuffer(GL_READ_FRAMEBUFFER, g_target_fbo);
+        G.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        G.BlitFramebuffer(0, 0, g_fb_w, g_fb_h, vx, vy, vx + vw, vy + vh,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
     }
 
     g_swap_window_fn();
 
     /* Restore exact guest GL state */
     G.ClearColor(prev_cc[0], prev_cc[1], prev_cc[2], prev_cc[3]);
+    if (G.ColorMask) G.ColorMask(prev_cm[0], prev_cm[1], prev_cm[2], prev_cm[3]);
     G.BindFramebuffer(GL_FRAMEBUFFER, prev_fbo ? (GLuint)prev_fbo : g_target_fbo);
     G.Viewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
     if (had_scissor) G.Enable(GL_SCISSOR_TEST);
@@ -1545,8 +1585,11 @@ static int load_gl_procs(GetProcFn get_proc, void *lib_fallback)
     LOAD_GL(Flush, "glFlush");
     LOAD_GL(Finish, "glFinish");
     LOAD_GL(GetError, "glGetError");
+    LOAD_GL(GetBooleanv, "glGetBooleanv");
     LOAD_GL(GetIntegerv, "glGetIntegerv");
     LOAD_GL(GetFloatv, "glGetFloatv");
+    LOAD_GL(GetVertexAttribiv, "glGetVertexAttribiv");
+    LOAD_GL(GetVertexAttribPointerv, "glGetVertexAttribPointerv");
     LOAD_GL(GetString, "glGetString");
     LOAD_GL(GetShaderiv, "glGetShaderiv");
     LOAD_GL(GetShaderInfoLog, "glGetShaderInfoLog");
@@ -1740,7 +1783,7 @@ static int try_init_sdl2(const char *title, double scale)
     pSDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
     pSDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
     pSDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
-    pSDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+    pSDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
     pSDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     pSDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     pSDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
@@ -2212,7 +2255,7 @@ int main(int argc, char **argv)
     }
 
     setup_target_fbo(800, 480);
-    if (!g_headless && !G.BlitFramebuffer) init_blit_quad();
+    if (!g_headless) init_blit_quad();
     present_to_window();
 
     int gl_srv = make_unix_server(gl_sock);

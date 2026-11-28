@@ -134,6 +134,19 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             self.assertEqual(len(bind_idx), 1)
             self.assertLess(tmpfs_idx[0], bind_idx[0])
 
+    def test_build_bwrap_cmd_clears_host_env(self) -> None:
+        from cmu_sim.native_user import NATIVE_INIT_SCRIPT, NativeConfig, NativeSession
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rootfs = root / "rootfs"
+            rootfs.mkdir()
+            paths = SimPaths(root / "state")
+            runner = NativeSession(paths, NativeConfig())
+            cmd = runner._build_bwrap_cmd(rootfs, root / "qemu-arm")
+            self.assertIn("--clearenv", cmd)
+            self.assertIn("unset WAYLAND_DISPLAY DISPLAY", NATIVE_INIT_SCRIPT)
+
     def test_compute_mod_binds_modes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -67,6 +67,7 @@ exec /jci/opera/opera "$@" --noHWAccel --noWatchdogs 2>&1
 """
 
 NATIVE_INIT_SCRIPT = """#!/bin/sh
+unset WAYLAND_DISPLAY DISPLAY
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/jci/bin:/jci/scripts
 export LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib
 export XDG_RUNTIME_DIR=/tmp
@@ -485,6 +486,9 @@ class NativeSession:
     def _build_bwrap_cmd(self, rootfs_dir: Path, qemu_user: Path) -> list[str]:
         cmd = [
             "bwrap",
+            "--clearenv",
+            "--setenv", "PATH", "/sbin:/bin:/usr/sbin:/usr/bin:/jci/bin:/jci/scripts",
+            "--setenv", "HOME", "/tmp",
             "--unshare-user", "--uid", "0", "--gid", "0",
             "--unshare-pid",
             "--die-with-parent",
