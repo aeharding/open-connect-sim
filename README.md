@@ -32,6 +32,13 @@ On every run after that (cached):
 - **Native window controls:** click/drag = touch, Arrows = tilt, Enter = select, Backspace = back, `M`/`N` or mouse wheel = Commander Knob CW/CCW, `H` = Home, `F12` = save PNG screenshot
 - **Headless / CI screenshot:** `./cmu-sim run --headless --screenshot homescreen.png`
 - **Live CLI input & capture:** `./cmu-sim input key cw`, `./cmu-sim input tap 400 415`, `./cmu-sim screenshot out.png`
+- **Virtual USB drives (`/tmp/mnt/sda1` & `/mnt/sda1`):**
+  ```sh
+  ./cmu-sim run --usb ./my-usb --usb-dir ./usb-fixtures --web-port 8080
+  ./cmu-sim usb insert ./my-usb               # hot-insert into sda1 (or --slot sdb1 / --preset empty)
+  ./cmu-sim usb status                        # JSON status of mounted USB slots
+  ./cmu-sim usb eject                         # eject sda1 (or --all)
+  ```
 
 ## Full-system QEMU mode (`--backend qemu`)
 
@@ -58,8 +65,18 @@ Hot-push files or run commands inside a running full-system snapshot without reb
 ```python
 from cmu_sim.harness import SimHarness
 
+# Fast native backend (~9-10s cold boot, live --mod + virtual USB):
+with SimHarness.native(mod_dir="./my-mod", failure_artifact_dir="artifacts") as cmu:
+    cmu.insert_usb("./test-usb")             # mounts at /tmp/mnt/sda1 & /mnt/sda1
+    sha0 = cmu.screen_hash()
+    cmu.tap(400, 240)
+    cmu.wait_for_screen_change(sha0, timeout=10.0)
+    cmu.eject_usb()
+
+# Or full-system QEMU snapshot resume (~1.3s):
 with SimHarness.from_snapshot("homescreen.snap", failure_artifact_dir="artifacts") as cmu:
     cmu.push_dir("./my-mod", "/jci/gui/apps/_openconnect")
+    cmu.insert_usb("./test-usb")
     sha0 = cmu.screen_hash()
     cmu.key("cw")
     cmu.wait_for_screen_change(sha0, timeout=10.0)

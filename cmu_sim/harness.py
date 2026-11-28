@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -22,8 +23,10 @@ from typing import Optional
 
 from .exec_client import ExecAgentClient, ExecResult
 from .input_client import InputBridgeClient
+from .native_user import NativeConfig, NativeControlClient, NativeSession
 from .paths import SimPaths, default_state_dir
 from .runner import RunConfig, SimulatorSession
+from .usb import DEFAULT_USB_SLOT, UsbSlotState
 from .vnc import VncClient, encode_png
 
 
@@ -73,6 +76,33 @@ class SimHarness:
         )
         art = Path(failure_artifact_dir).resolve() if failure_artifact_dir else None
         return cls(SimPaths(st), cfg, failure_artifact_dir=art)
+
+    @classmethod
+    def native(
+        cls,
+        *,
+        mod_dir: Optional[str | Path] = None,
+        mod_target: Optional[str] = None,
+        usb_specs: tuple[str, ...] = (),
+        usb_dir: Optional[str | Path] = None,
+        state_dir: Optional[str | Path] = None,
+        run_name: str = "harness-native",
+        auto_agree: bool = True,
+        headless: bool = True,
+        failure_artifact_dir: Optional[str | Path] = None,
+    ) -> "NativeHarness":
+        st = Path(state_dir).expanduser().resolve() if state_dir else default_state_dir()
+        cfg = NativeConfig(
+            run_name=run_name,
+            mod_dir=Path(mod_dir).expanduser().resolve() if mod_dir else None,
+            mod_target=mod_target,
+            usb_specs=tuple(usb_specs),
+            usb_dir=Path(usb_dir).expanduser().resolve() if usb_dir else None,
+            auto_agree=auto_agree,
+            headless=headless,
+        )
+        art = Path(failure_artifact_dir).resolve() if failure_artifact_dir else None
+        return NativeHarness(SimPaths(st), cfg, failure_artifact_dir=art)
 
     def _read_uart_loop(self) -> None:
         assert self.session.proc is not None and self.session.proc.stdout is not None
@@ -168,6 +198,22 @@ class SimHarness:
     def push_dir(self, local_dir: str | Path, guest_root: str = "/") -> int:
         return self._exec.push_dir(local_dir, guest_root)
 
+    def insert_usb(
+        self,
+        source: Optional[str | Path] = None,
+        *,
+        slot: str = DEFAULT_USB_SLOT,
+        preset: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> UsbSlotState:
+        return self.session.insert_usb(source, slot=slot, preset=preset, label=label)
+
+    def eject_usb(self, slot: str = DEFAULT_USB_SLOT) -> bool:
+        return self.session.eject_usb(slot=slot)
+
+    def usb_status(self) -> dict[str, UsbSlotState]:
+        return self.session.usb_status()
+
     def grab_rgb(self) -> tuple[int, int, bytes]:
         with VncClient(str(self.session.vnc_sock), timeout=5.0) as vnc:
             return vnc.width, vnc.height, vnc.grab_rgb(incremental=False)
@@ -181,6 +227,137 @@ class SimHarness:
         Path(out_png).parent.mkdir(parents=True, exist_ok=True)
         Path(out_png).write_bytes(encode_png(w, h, rgb))
         return hashlib.sha256(rgb).hexdigest()[:16]
+
+    def wait_for_screen_change(
+        self, prev_hash: str, *, timeout: float = 15.0, poll_interval: float = 0.15
+    ) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            cur = self.screen_hash()
+            if cur != prev_hash:
+                return cur
+            time.sleep(poll_interval)
+        raise TimeoutError(f"Screen did not change from {prev_hash} within {timeout}s")
+
+    def wait_for_screen_settle(
+        self, *, quiet_sec: float = 1.5, timeout: float = 20.0, poll_interval: float = 0.2
+    ) -> str:
+        deadline = time.monotonic() + timeout
+        last = self.screen_hash()
+        stable_since = time.monotonic()
+        while time.monotonic() < deadline:
+            time.sleep(poll_interval)
+            cur = self.screen_hash()
+            if cur != last:
+                last = cur
+                stable_since = time.monotonic()
+            elif (time.monotonic() - stable_since) >= quiet_sec:
+                return last
+        return last
+
+
+class NativeHarness:
+    """Context-manager integration test driver wrapping a fast native `NativeSession`."""
+
+    def __init__(
+        self,
+        paths: SimPaths,
+        cfg: NativeConfig,
+        *,
+        failure_artifact_dir: Optional[Path] = None,
+    ) -> None:
+        self.paths = paths
+        self.cfg = cfg
+        self.failure_artifact_dir = failure_artifact_dir
+        self.session = NativeSession(paths, cfg)
+        self._ctrl = NativeControlClient(self.session.ctrl_sock, timeout=5.0)
+
+    def start(self, ready_timeout: float = 45.0) -> "NativeHarness":
+        try:
+            self.session.start(wait_home=True, home_timeout=ready_timeout)
+            return self
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        self.session.stop()
+
+    def __enter__(self) -> "NativeHarness":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None and self.failure_artifact_dir is not None:
+            try:
+                self.failure_artifact_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            try:
+                self.screenshot(self.failure_artifact_dir / f"{self.cfg.run_name}-failure.png")
+            except Exception:
+                pass
+            try:
+                (self.failure_artifact_dir / f"{self.cfg.run_name}-native.log").write_text(
+                    "\n".join(self.logs()) + "\n"
+                )
+            except Exception:
+                pass
+        self.stop()
+
+    def logs(self) -> list[str]:
+        return self.session.logs()
+
+    def wait_for_log(self, pattern: str, *, timeout: float = 15.0, regex: bool = False) -> str:
+        rx = re.compile(pattern) if regex else None
+        deadline = time.monotonic() + timeout
+        scanned = 0
+        while time.monotonic() < deadline:
+            all_lines = self.session.logs()
+            chunk = all_lines[scanned:]
+            scanned = len(all_lines)
+            for line in chunk:
+                if (rx.search(line) is not None) if rx else (pattern in line):
+                    return line
+            time.sleep(0.05)
+        raise TimeoutError(f"Timed out after {timeout}s waiting for guest log matching {pattern!r}")
+
+    def tap(self, x: int, y: int) -> str:
+        return self._ctrl.tap(x, y)
+
+    def key(self, name: str) -> str:
+        return self._ctrl.key(name)
+
+    def insert_usb(
+        self,
+        source: Optional[str | Path] = None,
+        *,
+        slot: str = DEFAULT_USB_SLOT,
+        preset: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> UsbSlotState:
+        return self.session.insert_usb(source, slot=slot, preset=preset, label=label)
+
+    def eject_usb(self, slot: str = DEFAULT_USB_SLOT) -> bool:
+        return self.session.eject_usb(slot=slot)
+
+    def usb_status(self) -> dict[str, UsbSlotState]:
+        return self.session.usb_status()
+
+    def usb_path(self, slot: str = DEFAULT_USB_SLOT) -> Path:
+        return self.session.usb_host_path(slot=slot)
+
+    def screenshot(self, out_png: str | Path) -> str:
+        out = Path(out_png).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        rc = self._ctrl.screenshot(out)
+        if rc != "OK":
+            raise RuntimeError(f"Native screenshot failed: {rc}")
+        return hashlib.sha256(out.read_bytes()).hexdigest()[:16]
+
+    def screen_hash(self) -> str:
+        with tempfile.TemporaryDirectory(prefix="cmu-hash-") as td:
+            p = Path(td) / "frame.png"
+            return self.screenshot(p)
 
     def wait_for_screen_change(
         self, prev_hash: str, *, timeout: float = 15.0, poll_interval: float = 0.15

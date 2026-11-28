@@ -23,6 +23,7 @@ from .paths import SimPaths, default_state_dir, repo_root
 from .qmp import QmpClient
 from .runner import RunConfig, SimulatorSession
 from .up_extract import extract_up_firmware, import_rootfs_directory
+from .usb import BUILTIN_USB_PRESETS, DEFAULT_USB_SLOT, UsbManager
 from .viewer import start_viewer_server
 from .vnc import capture_screenshot
 
@@ -183,6 +184,26 @@ def cmd_build_hostgl(args: argparse.Namespace, paths: SimPaths) -> int:
     return 0
 
 
+def _guest_helpers_stale(paths: SimPaths) -> bool:
+    compat_so = paths.mesa_stage / "lib" / "libcmu-user-compat.so"
+    hostgl_so = paths.mesa_stage / "hostgl" / "libGLESv2.so.2"
+    egl_so = paths.mesa_stage / "hostgl" / "libEGL.so.1"
+    if not compat_so.is_file() or not hostgl_so.is_file() or not egl_so.is_file():
+        return True
+    guest_dir = repo_root() / "guest"
+    if not guest_dir.is_dir():
+        return False
+    checks = (
+        (guest_dir / "cmu-user-compat.c", compat_so),
+        (guest_dir / "hostgl" / "libegl_hostgl.c", egl_so),
+        (guest_dir / "hostgl" / "libgles2_hostgl.c", hostgl_so),
+    )
+    for src, dst in checks:
+        if src.is_file() and src.stat().st_mtime > dst.stat().st_mtime:
+            return True
+    return False
+
+
 def _native_ready(paths: SimPaths) -> bool:
     return (
         shutil.which("bwrap") is not None
@@ -230,16 +251,22 @@ def cmd_run(args: argparse.Namespace, paths: SimPaths) -> int:
         if not paths.qemu_user_bin.is_file():
             print("First-time setup: building static qemu-arm (~30s) ...", flush=True)
             cmd_build_qemu(argparse.Namespace(image=None, user_only=True), paths)
-        compat_so = paths.mesa_stage / "lib" / "libcmu-user-compat.so"
-        hostgl_so = paths.mesa_stage / "hostgl" / "libGLESv2.so.2"
-        if (not compat_so.is_file() or not hostgl_so.is_file()) and paths.rootfs_dir.is_dir():
-            print("First-time setup: building ARMv7 guest helpers (~15s) ...", flush=True)
-            cmd_build_mesa(argparse.Namespace(rootfs=str(paths.rootfs_dir), image=None, helpers_only=True), paths)
+        if _guest_helpers_stale(paths) and paths.rootfs_dir.is_dir():
+            if shutil.which("docker"):
+                print("Building/updating ARMv7 guest helpers (~15s) ...", flush=True)
+                cmd_build_mesa(argparse.Namespace(rootfs=str(paths.rootfs_dir), image=None, helpers_only=True), paths)
+            elif not (paths.mesa_stage / "lib" / "libcmu-user-compat.so").is_file():
+                _require_docker("ARMv7 guest helpers")
 
+        native_web_port = args.web_port if (not args.no_web and args.web_port is not None) else None
         ncfg = NativeConfig(
             run_name=args.name,
             mod_dir=Path(args.mod_dir).resolve() if args.mod_dir else None,
             mod_target=args.mod_target,
+            usb_specs=tuple(args.usb or ()),
+            usb_dir=Path(args.usb_dir).resolve() if args.usb_dir else None,
+            web_port=native_web_port,
+            web_host=args.web_host,
             auto_agree=not args.no_auto_agree,
             headless=args.headless or args.no_web,
             scale=args.scale,
@@ -250,12 +277,15 @@ def cmd_run(args: argparse.Namespace, paths: SimPaths) -> int:
         )
         return NativeSession(paths, ncfg).run_interactive()
 
+    qemu_web_port = None if args.no_web else (8080 if args.web_port is None else args.web_port)
     cfg = RunConfig(
         run_name=args.name,
         mod_dir=Path(args.mod_dir).resolve() if args.mod_dir else None,
+        usb_specs=tuple(args.usb or ()),
+        usb_dir=Path(args.usb_dir).resolve() if args.usb_dir else None,
         snapshot_in=Path(args.snapshot).resolve() if args.snapshot else None,
         snapshot_out=Path(args.save_snapshot).resolve() if args.save_snapshot else None,
-        web_port=None if args.no_web else args.web_port,
+        web_port=qemu_web_port,
         web_host=args.web_host,
         auto_agree=not args.no_auto_agree,
         cpus=args.cpus,
@@ -402,11 +432,73 @@ def cmd_snapshot_save(args: argparse.Namespace, paths: SimPaths) -> int:
     return 0
 
 
+def cmd_usb(args: argparse.Namespace, paths: SimPaths) -> int:
+    run_dir = paths.runs_dir / args.name
+    meta = _session_meta(paths, args.name)
+    if not meta:
+        if (run_dir / "guest_tmp").is_dir():
+            meta = {"backend": "native", "guest_tmp": str(run_dir / "guest_tmp"), "control_dir": str(run_dir / "control")}
+        elif (run_dir / "control" / "exec.sock").exists():
+            meta = {"backend": "qemu", "control_dir": str(run_dir / "control")}
+        else:
+            print(f"No active session found for --name {args.name!r} under {run_dir}", file=sys.stderr)
+            return 1
+    mgr = UsbManager.from_session_meta(run_dir, meta)
+
+    if args.usb_action == "insert":
+        source = args.source
+        preset = args.preset
+        if source is None and preset is None:
+            preset = "empty"
+        st = mgr.insert(source, slot=args.slot, preset=preset, label=args.label)
+        print(json.dumps(st.to_dict(), indent=2))
+        return 0
+    if args.usb_action == "eject":
+        if args.all:
+            ejected = mgr.eject_all()
+            print(json.dumps({"ejected": ejected}, indent=2))
+            return 0
+        was_present = mgr.eject(slot=args.slot)
+        print(json.dumps({"slot": args.slot, "ejected": was_present}, indent=2))
+        return 0
+    if args.usb_action == "status":
+        slots = {k: v.to_dict() for k, v in mgr.status().items()}
+        print(json.dumps({"backend": mgr.backend, "slots": slots, "presets": mgr.presets()}, indent=2))
+        return 0
+    raise ValueError(f"Unsupported usb action: {args.usb_action}")
+
+
 def cmd_viewer(args: argparse.Namespace, paths: SimPaths) -> int:
+    run_dir = paths.runs_dir / args.name
+    meta = _session_meta(paths, args.name)
     ctrl = _control_dir(paths, args.name)
-    vnc = args.vnc or str(ctrl / "vnc.sock")
-    inp = args.input_sock or str(ctrl / "input.sock")
-    server, cache = start_viewer_server(vnc, inp, host=args.host, port=args.port)
+    usb_mgr = None
+    if meta:
+        usb_dir = Path(args.usb_dir).resolve() if getattr(args, "usb_dir", None) else None
+        usb_mgr = UsbManager.from_session_meta(run_dir, meta)
+        if usb_dir is not None:
+            usb_mgr.usb_dir = usb_dir
+
+    ctrl_sock = Path(meta["ctrl_sock"]) if meta.get("ctrl_sock") else (ctrl / "ctrl.sock")
+    if not args.vnc and meta.get("backend") == "native" and ctrl_sock.exists():
+        server, cache = start_viewer_server(
+            None,
+            None,
+            host=args.host,
+            port=args.port,
+            native_ctrl_sock=str(ctrl_sock),
+            usb_manager=usb_mgr,
+        )
+    else:
+        vnc = args.vnc or str(ctrl / "vnc.sock")
+        inp = args.input_sock or str(ctrl / "input.sock")
+        server, cache = start_viewer_server(
+            vnc,
+            inp,
+            host=args.host,
+            port=args.port,
+            usb_manager=usb_mgr,
+        )
     print(f"HTML5 viewer listening at http://{args.host}:{args.port}/ (Ctrl-C to stop)", flush=True)
     try:
         while True:
@@ -478,11 +570,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--backend", choices=["auto", "native", "qemu"], default="auto", help="Execution backend (default: auto -> native)")
     p_run.add_argument("--mod", "--mod-dir", dest="mod_dir", help="Host directory live-mounted into guest (rootfs tree or single app folder)")
     p_run.add_argument("--mod-target", help="Explicit guest mount path for --mod (e.g. /jci/gui/apps/_openconnect)")
+    p_run.add_argument("--usb", action="append", metavar="[SLOT=]PATH|empty", help="Insert virtual USB drive at startup (e.g. --usb ./usb-dir or --usb sdb1=./other)")
+    p_run.add_argument("--usb-dir", help="Host directory of USB fixtures exposed in the HTML5 viewer USB dropdown")
     p_run.add_argument("--headless", action="store_true", help="Run without opening a desktop window (offscreen EGL/GLX)")
     p_run.add_argument("--scale", type=float, default=1.0, help="Initial native window scale factor (default: 1.0)")
     p_run.add_argument("--snapshot", help="Restore live VM snapshot file (~1-2s resume, qemu backend)")
     p_run.add_argument("--save-snapshot", help="Auto-save live VM snapshot once Home Screen is ready (qemu backend)")
-    p_run.add_argument("--web-port", type=int, default=8080, help="Built-in HTML5 viewer port for qemu backend (default: 8080)")
+    p_run.add_argument("--web-port", type=int, default=None, help="Built-in HTML5 viewer + USB UI port (default: 8080 for qemu, off for native unless passed)")
     p_run.add_argument("--web-host", default="127.0.0.1", help="HTML5 viewer bind address")
     p_run.add_argument("--no-web", action="store_true", help="Disable HTML5 viewer / desktop window (headless CI mode)")
     p_run.add_argument("--no-auto-agree", action="store_true", help="Do not auto-accept Disclaimer screen")
@@ -528,10 +622,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_sn.add_argument("--qmp", help="Explicit qmp.sock path")
     p_sn.add_argument("output", help="Output snapshot path")
 
-    p_vw = sub.add_parser("viewer", help="Attach standalone HTML5 viewer to an already-running simulator")
+    p_usb = sub.add_parser("usb", help="Insert, eject, or inspect virtual USB flash drives (/tmp/mnt/sda1, /mnt/sda1)")
+    p_usb.add_argument("--name", default="default", help="Session name under runs/")
+    usb_sub = p_usb.add_subparsers(dest="usb_action", required=True)
+
+    p_usb_in = usb_sub.add_parser("insert", help="Insert a host folder, file, or preset as a virtual USB drive")
+    p_usb_in.add_argument("source", nargs="?", help="Host directory or file to stage onto the USB drive (omit for --preset empty)")
+    p_usb_in.add_argument("--slot", default=DEFAULT_USB_SLOT, help="USB slot name (default: sda1; also sdb1)")
+    p_usb_in.add_argument("--preset", choices=sorted(BUILTIN_USB_PRESETS), help="Built-in USB preset (e.g. empty)")
+    p_usb_in.add_argument("--label", help="Optional display label for status/UI")
+
+    p_usb_ej = usb_sub.add_parser("eject", help="Eject a virtual USB drive")
+    p_usb_ej.add_argument("--slot", default=DEFAULT_USB_SLOT, help="USB slot name (default: sda1)")
+    p_usb_ej.add_argument("--all", action="store_true", help="Eject all inserted USB slots")
+
+    usb_sub.add_parser("status", help="Show inserted virtual USB drives as JSON")
+
+    p_vw = sub.add_parser("viewer", help="Attach standalone HTML5 viewer + USB controls to an already-running simulator")
     p_vw.add_argument("--name", default="default")
     p_vw.add_argument("--vnc", help="Explicit vnc.sock")
     p_vw.add_argument("--input-sock", help="Explicit input.sock")
+    p_vw.add_argument("--usb-dir", help="Host directory of USB fixtures for the USB dropdown")
     p_vw.add_argument("--host", default="127.0.0.1")
     p_vw.add_argument("--port", type=int, default=8080)
 
@@ -558,6 +669,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "pull": cmd_pull,
         "screenshot": cmd_screenshot,
         "snapshot-save": cmd_snapshot_save,
+        "usb": cmd_usb,
         "viewer": cmd_viewer,
         "doctor": cmd_doctor,
     }

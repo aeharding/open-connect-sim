@@ -22,6 +22,7 @@ from .input_client import InputBridgeClient
 from .overlay import assemble_run_initrd
 from .paths import SimPaths
 from .qmp import QmpClient
+from .usb import DEFAULT_USB_SLOT, UsbManager, UsbSlotState, parse_usb_spec
 from .viewer import LogRingBuffer, start_viewer_server
 from .vnc import VncClient, capture_screenshot
 
@@ -37,6 +38,8 @@ KERNEL_CMDLINE = (
 class RunConfig:
     run_name: str = "default"
     mod_dir: Optional[Path] = None
+    usb_specs: tuple[str, ...] = ()
+    usb_dir: Optional[Path] = None
     snapshot_in: Optional[Path] = None
     snapshot_out: Optional[Path] = None
     web_port: Optional[int] = 8080
@@ -77,6 +80,12 @@ class SimulatorSession:
         self.lock_path = self.run_dir / "session.lock"
         self.meta_path = self.run_dir / "session.json"
         self.uart_log = self.run_dir / "uart.log"
+        self.usb = UsbManager(
+            self.run_dir,
+            backend="qemu",
+            exec_sock=self.exec_sock,
+            usb_dir=cfg.usb_dir,
+        )
         self.proc: Optional[subprocess.Popen] = None
         self._lock_fh = None
 
@@ -246,10 +255,12 @@ class SimulatorSession:
             self.meta_path.write_text(
                 json.dumps(
                     {
+                        "backend": "qemu",
                         "name": self.cfg.run_name,
                         "pid": self.proc.pid,
                         "docker_image": self.cfg.docker_image,
                         "control_dir": str(self.control_dir),
+                        "usb_dir": str(self.cfg.usb_dir) if self.cfg.usb_dir else None,
                         "ram_mb": self.cfg.ram_mb,
                         "cpus": self.cfg.cpus,
                     },
@@ -257,6 +268,8 @@ class SimulatorSession:
                 )
                 + "\n"
             )
+            if self.usb.state_file.exists():
+                self.usb.state_file.unlink()
         except Exception:
             self._release_lock()
             raise
@@ -327,6 +340,30 @@ class SimulatorSession:
     def exec_client(self) -> ExecAgentClient:
         return ExecAgentClient(str(self.exec_sock))
 
+    def insert_usb(
+        self,
+        source: Optional[str | Path] = None,
+        *,
+        slot: str = DEFAULT_USB_SLOT,
+        preset: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> UsbSlotState:
+        return self.usb.insert(source, slot=slot, preset=preset, label=label)
+
+    def eject_usb(self, slot: str = DEFAULT_USB_SLOT) -> bool:
+        return self.usb.eject(slot=slot)
+
+    def usb_status(self) -> dict[str, UsbSlotState]:
+        return self.usb.status()
+
+    def _apply_initial_usb_specs(self) -> None:
+        if not self.cfg.usb_specs:
+            return
+        for spec in self.cfg.usb_specs:
+            slot, source, preset = parse_usb_spec(spec)
+            st = self.usb.insert(source, slot=slot, preset=preset)
+            print(f"[usb] inserted {st.label!r} at {st.guest_path} ({st.file_count} files)", flush=True)
+
     def run_interactive(self) -> int:
         inp = self.input_client()
         log_ring = LogRingBuffer(maxlen=400)
@@ -362,6 +399,7 @@ class SimulatorSession:
                     host=self.cfg.web_host,
                     port=self.cfg.web_port,
                     log_buffer=log_ring,
+                    usb_manager=self.usb,
                 )
                 print(
                     f"[cmu-sim] HTML5 viewer: http://{self.cfg.web_host}:{self.cfg.web_port}/",
@@ -375,6 +413,7 @@ class SimulatorSession:
             if self.cfg.snapshot_in is not None:
                 dt = self.wait_running_from_snapshot()
                 print(f"[cmu-sim] Resumed from snapshot in {dt:.2f}s", flush=True)
+                self._apply_initial_usb_specs()
                 if self.cfg.screenshot_out:
                     time.sleep(0.5)
                     w, h, nz, dg = capture_screenshot(str(self.vnc_sock), self.cfg.screenshot_out)
@@ -491,6 +530,12 @@ class SimulatorSession:
                         )
                     ):
                         print(f"[{el:6.1f}s] {s[:220]}", flush=True)
+
+                    if "CMU_SIM_BOOT stage=input_ready" in s and self.cfg.usb_specs and not self.usb.status():
+                        try:
+                            self._apply_initial_usb_specs()
+                        except Exception as exc:
+                            print(f"[usb] initial insert failed: {exc}", flush=True)
 
                     if "CMU_FFB_CONSOLE frame-changed" in s:
                         last_frame_change_at = time.monotonic()

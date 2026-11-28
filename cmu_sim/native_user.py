@@ -27,6 +27,8 @@ from typing import Optional
 
 from .overlay import AUDIO_STUB_TEMPLATE, build_lean_sm_conf, patch_compositor_conf
 from .paths import SimPaths, repo_root
+from .usb import DEFAULT_USB_SLOT, UsbManager, UsbSlotState, parse_usb_spec
+from .viewer import LogRingBuffer, start_viewer_server
 
 NATIVE_OPERA_WRAPPER = """#!/bin/sh
 export LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so
@@ -235,6 +237,10 @@ class NativeConfig:
     run_name: str = "default"
     mod_dir: Optional[Path] = None
     mod_target: Optional[str] = None
+    usb_specs: tuple[str, ...] = ()
+    usb_dir: Optional[Path] = None
+    web_port: Optional[int] = None
+    web_host: str = "127.0.0.1"
     auto_agree: bool = True
     headless: bool = False
     scale: float = 1.0
@@ -261,6 +267,12 @@ class NativeSession:
         self.touch_sock = self.guest_tmp / "cmu-in-touch.sock"
         self.kbd_sock = self.guest_tmp / "cmu-in-kbd.sock"
         self.log_sock = self.guest_tmp / "dev_log"
+        self.usb = UsbManager(
+            self.run_dir,
+            backend="native",
+            guest_tmp=self.guest_tmp,
+            usb_dir=cfg.usb_dir,
+        )
 
         self._stop_ev = threading.Event()
         self._home_ev = threading.Event()
@@ -269,6 +281,11 @@ class NativeSession:
         self._hostgl: Optional[subprocess.Popen] = None
         self._guest: Optional[subprocess.Popen] = None
         self._log_srv: Optional[socket.socket] = None
+        self._viewer_server = None
+        self._viewer_cache = None
+        self._log_ring = LogRingBuffer(maxlen=500)
+        self._log_lines: list[str] = []
+        self._log_lock = threading.Lock()
         self.disclaimer_sec: Optional[float] = None
         self.home_sec: Optional[float] = None
 
@@ -357,6 +374,13 @@ class NativeSession:
         init_sh.write_text(NATIVE_INIT_SCRIPT)
         init_sh.chmod(0o755)
 
+        if self.usb.state_file.exists():
+            self.usb.state_file.unlink()
+        for spec in self.cfg.usb_specs:
+            slot, source, preset = parse_usb_spec(spec)
+            st = self.usb.insert(source, slot=slot, preset=preset)
+            print(f"[usb] inserted {st.label!r} at {st.guest_path} ({st.file_count} files)", flush=True)
+
         (self.run_dir / "session.json").write_text(
             json.dumps(
                 {
@@ -364,6 +388,8 @@ class NativeSession:
                     "run_name": self.cfg.run_name,
                     "control_dir": str(self.control_dir),
                     "ctrl_sock": str(self.ctrl_sock),
+                    "guest_tmp": str(self.guest_tmp),
+                    "usb_dir": str(self.cfg.usb_dir) if self.cfg.usb_dir else None,
                     "headless": self.cfg.headless,
                 },
                 indent=2,
@@ -404,8 +430,10 @@ class NativeSession:
                     break
                 line = raw.decode("latin1", "replace").strip()
                 dt = time.monotonic() - self._t0
-                if self.cfg.verbose and "JCIDBUS_conn_poll" not in line:
-                    print(f"[+{dt:.2f}s] [syslog] {line}", flush=True)
+                if "JCIDBUS_conn_poll" not in line:
+                    self._record_log(f"[+{dt:.2f}s] [syslog] {line}")
+                    if self.cfg.verbose:
+                        print(f"[+{dt:.2f}s] [syslog] {line}", flush=True)
                 if "SYSTEM_NormalState" in line and "StateEnter" in line:
                     print(f"[+{dt:.2f}s] SYSTEM_NormalState reached", flush=True)
                 elif "template transition complete for Dialog3Tmplt1" in line:
@@ -545,8 +573,108 @@ class NativeSession:
         ]
         return cmd
 
+    def _record_log(self, line: str) -> None:
+        self._log_ring.append(line)
+        with self._log_lock:
+            self._log_lines.append(line)
+
+    def logs(self) -> list[str]:
+        with self._log_lock:
+            return list(self._log_lines)
+
+    def insert_usb(
+        self,
+        source: Optional[str | Path] = None,
+        *,
+        slot: str = DEFAULT_USB_SLOT,
+        preset: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> UsbSlotState:
+        return self.usb.insert(source, slot=slot, preset=preset, label=label)
+
+    def eject_usb(self, slot: str = DEFAULT_USB_SLOT) -> bool:
+        return self.usb.eject(slot=slot)
+
+    def usb_status(self) -> dict[str, UsbSlotState]:
+        return self.usb.status()
+
+    def usb_host_path(self, slot: str = DEFAULT_USB_SLOT) -> Path:
+        return self.usb.host_slot_path(slot)
+
+    def start(self, *, wait_home: bool = False, home_timeout: float = 45.0) -> None:
+        rootfs_dir, qemu_user, hostgl_bin = self._validate_prereqs()
+        self._stop_ev.clear()
+        self._home_ev.clear()
+        self._t0 = time.monotonic()
+        self._prepare_runtime(rootfs_dir)
+        self._start_syslog_listener()
+        self._start_hostgl(hostgl_bin)
+        if self.cfg.web_port:
+            self._viewer_server, self._viewer_cache = start_viewer_server(
+                None,
+                None,
+                host=self.cfg.web_host,
+                port=self.cfg.web_port,
+                log_buffer=self._log_ring,
+                native_ctrl_sock=str(self.ctrl_sock),
+                usb_manager=self.usb,
+            )
+            print(
+                f"[cmu-sim] HTML5 viewer + USB controls: http://{self.cfg.web_host}:{self.cfg.web_port}/",
+                flush=True,
+            )
+        bwrap_cmd = self._build_bwrap_cmd(rootfs_dir, qemu_user)
+        self._guest = subprocess.Popen(
+            bwrap_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+        def pump_guest() -> None:
+            assert self._guest and self._guest.stdout
+            for line in self._guest.stdout:
+                s = line.rstrip("\r\n")
+                if s:
+                    self._record_log(f"[+{time.monotonic() - self._t0:.2f}s] {s}")
+                if (
+                    self.cfg.verbose
+                    or "CMU_SIM_BOOT" in line
+                    or "CMU_LAB_OPERA" in line
+                    or line.startswith("bwrap:")
+                    or "FATAL" in line
+                ):
+                    print(f"[+{time.monotonic() - self._t0:.2f}s] {line}", end="", flush=True)
+
+        threading.Thread(target=pump_guest, daemon=True).start()
+
+        if wait_home:
+            deadline = time.monotonic() + home_timeout
+            while time.monotonic() < deadline:
+                if self._home_ev.is_set():
+                    return
+                if self._guest.poll() is not None:
+                    raise RuntimeError(f"Native guest exited prematurely (rc={self._guest.returncode})")
+                if self._hostgl and self._hostgl.poll() is not None:
+                    raise RuntimeError(f"cmu-hostgl-native exited prematurely (rc={self._hostgl.returncode})")
+                time.sleep(0.1)
+            raise TimeoutError(f"Timed out after {home_timeout}s waiting for Mazda Connect Home Screen")
+
     def stop(self) -> None:
         self._stop_ev.set()
+        if self._viewer_cache is not None:
+            try:
+                self._viewer_cache.stop()
+            except Exception:
+                pass
+            self._viewer_cache = None
+        if self._viewer_server is not None:
+            try:
+                self._viewer_server.shutdown()
+                self._viewer_server.server_close()
+            except Exception:
+                pass
+            self._viewer_server = None
         if self._guest and self._guest.poll() is None:
             self._guest.terminate()
             try:
@@ -580,39 +708,13 @@ class NativeSession:
             self._log_srv = None
 
     def run_interactive(self) -> int:
-        rootfs_dir, qemu_user, hostgl_bin = self._validate_prereqs()
-        self._t0 = time.monotonic()
-        self._prepare_runtime(rootfs_dir)
-        self._start_syslog_listener()
-
         old_sigint = signal.getsignal(signal.SIGINT)
         old_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGINT, lambda *_: self._stop_ev.set())
         signal.signal(signal.SIGTERM, lambda *_: self._stop_ev.set())
 
         try:
-            self._start_hostgl(hostgl_bin)
-            bwrap_cmd = self._build_bwrap_cmd(rootfs_dir, qemu_user)
-            self._guest = subprocess.Popen(
-                bwrap_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-
-            def pump_guest() -> None:
-                assert self._guest and self._guest.stdout
-                for line in self._guest.stdout:
-                    if (
-                        self.cfg.verbose
-                        or "CMU_SIM_BOOT" in line
-                        or "CMU_LAB_OPERA" in line
-                        or line.startswith("bwrap:")
-                        or "FATAL" in line
-                    ):
-                        print(f"[+{time.monotonic() - self._t0:.2f}s] {line}", end="", flush=True)
-
-            threading.Thread(target=pump_guest, daemon=True).start()
+            self.start(wait_home=False)
 
             if not self.cfg.headless:
                 print(
