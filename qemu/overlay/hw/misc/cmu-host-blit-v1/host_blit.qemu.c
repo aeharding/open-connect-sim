@@ -15,14 +15,6 @@
 #define CMU_HB_MAX_PAGES 2048u /* 8 MiB per surface */
 #define CMU_HB_DIV255(x) (((x) + 128u + (((x) + 128u) >> 8)) >> 8)
 
-typedef struct CmuHostBlitState {
-    SysBusDevice parent_obj;
-    MemoryRegion mmio;
-    uint32_t ops_count;
-} CmuHostBlitState;
-
-#define CMU_HOST_BLIT(o) OBJECT_CHECK(CmuHostBlitState, (o), TYPE_CMU_HOST_BLIT)
-
 typedef struct HbPage {
     uint8_t *host;
     MemoryRegion *mr;
@@ -36,6 +28,17 @@ typedef struct HbSurface {
     uint32_t start_off; /* byte offset of va_start within base_va_page */
     uint32_t total_len;
 } HbSurface;
+
+typedef struct CmuHostBlitState {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    uint32_t ops_count;
+    /* Heap-resident scratch tables (avoids ~96 KiB stack frames on WASM pthreads). */
+    HbSurface dst_surf;
+    HbSurface src_surf;
+} CmuHostBlitState;
+
+#define CMU_HOST_BLIT(o) OBJECT_CHECK(CmuHostBlitState, (o), TYPE_CMU_HOST_BLIT)
 
 static bool hb_map_surface(CPUState *cs, uint32_t va_start, uint32_t total_len,
                            bool is_write, HbSurface *surf)
@@ -104,7 +107,7 @@ static inline uint8_t hb_read_u8(const HbSurface *s, uint32_t off)
     return s->pages[off >> 12].host[off & 0xFFFu];
 }
 
-static bool hb_exec_fill(CPUState *cs, const CmuHostBlitCmd *cmd)
+static bool hb_exec_fill(CmuHostBlitState *s, CPUState *cs, const CmuHostBlitCmd *cmd)
 {
     if (cmd->dst_x0 < 0 || cmd->dst_y0 < 0 || cmd->w <= 0 || cmd->h <= 0 ||
         cmd->w > 4096 || cmd->h > 4096 ||
@@ -117,21 +120,21 @@ static bool hb_exec_fill(CPUState *cs, const CmuHostBlitCmd *cmd)
     if (start_off + span > 0x80000000ULL) {
         return false;
     }
-    HbSurface dst;
-    if (!hb_map_surface(cs, cmd->dst_va + (uint32_t)start_off, (uint32_t)span, true, &dst)) {
+    HbSurface *dst = &s->dst_surf;
+    if (!hb_map_surface(cs, cmd->dst_va + (uint32_t)start_off, (uint32_t)span, true, dst)) {
         return false;
     }
     const uint32_t pix = (uint32_t)cmd->p0;
     const uint32_t row_bytes = (uint32_t)cmd->w * 4u;
     for (int32_t y = 0; y < cmd->h; y++) {
-        uint32_t off = dst.start_off + (uint32_t)y * cmd->dst_stride;
+        uint32_t off = dst->start_off + (uint32_t)y * cmd->dst_stride;
         uint32_t rem = row_bytes;
         while (rem > 0) {
             uint32_t pg = off >> 12;
             uint32_t po = off & 0xFFFu;
             uint32_t chunk = 4096u - po;
             if (chunk > rem) chunk = rem;
-            uint8_t *p = dst.pages[pg].host + po;
+            uint8_t *p = dst->pages[pg].host + po;
             if (pix == 0u) {
                 memset(p, 0, chunk);
             } else {
@@ -143,11 +146,11 @@ static bool hb_exec_fill(CPUState *cs, const CmuHostBlitCmd *cmd)
             rem -= chunk;
         }
     }
-    hb_mark_dirty(&dst);
+    hb_mark_dirty(dst);
     return true;
 }
 
-static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
+static bool hb_exec_blit_2d(CmuHostBlitState *s, CPUState *cs, const CmuHostBlitCmd *cmd)
 {
     const int32_t sx0 = cmd->p0;
     const int32_t sy0 = cmd->p1;
@@ -169,9 +172,10 @@ static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
     const uint64_t s_start = (uint64_t)sy0 * cmd->src_stride + (uint64_t)sx0 * 4u;
     const uint64_t s_span  = (uint64_t)(cmd->h - 1) * cmd->src_stride + (uint64_t)cmd->w * 4u;
 
-    HbSurface dst, src;
-    if (!hb_map_surface(cs, cmd->dst_va + (uint32_t)d_start, (uint32_t)d_span, true, &dst) ||
-        !hb_map_surface(cs, cmd->src_va + (uint32_t)s_start, (uint32_t)s_span, false, &src)) {
+    HbSurface *dst = &s->dst_surf;
+    HbSurface *src = &s->src_surf;
+    if (!hb_map_surface(cs, cmd->dst_va + (uint32_t)d_start, (uint32_t)d_span, true, dst) ||
+        !hb_map_surface(cs, cmd->src_va + (uint32_t)s_start, (uint32_t)s_span, false, src)) {
         return false;
     }
 
@@ -184,8 +188,8 @@ static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
     if (opaque_copy) {
         const uint32_t row_bytes = (uint32_t)cmd->w * 4u;
         for (int32_t y = 0; y < cmd->h; y++) {
-            uint32_t doff = dst.start_off + (uint32_t)y * cmd->dst_stride;
-            uint32_t soff = src.start_off + (uint32_t)y * cmd->src_stride;
+            uint32_t doff = dst->start_off + (uint32_t)y * cmd->dst_stride;
+            uint32_t soff = src->start_off + (uint32_t)y * cmd->src_stride;
             uint32_t rem = row_bytes;
             while (rem > 0) {
                 uint32_t dpo = doff & 0xFFFu;
@@ -193,8 +197,8 @@ static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
                 uint32_t chunk = rem;
                 if (4096u - dpo < chunk) chunk = 4096u - dpo;
                 if (4096u - spo < chunk) chunk = 4096u - spo;
-                uint8_t *dp = dst.pages[doff >> 12].host + dpo;
-                const uint8_t *sp = src.pages[soff >> 12].host + spo;
+                uint8_t *dp = dst->pages[doff >> 12].host + dpo;
+                const uint8_t *sp = src->pages[soff >> 12].host + spo;
                 if (s_alpha && d_alpha) {
                     memcpy(dp, sp, chunk);
                 } else {
@@ -210,7 +214,7 @@ static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
                 rem -= chunk;
             }
         }
-        hb_mark_dirty(&dst);
+        hb_mark_dirty(dst);
         return true;
     }
 
@@ -219,8 +223,8 @@ static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
     }
 
     for (int32_t y = 0; y < cmd->h; y++) {
-        uint32_t doff = dst.start_off + (uint32_t)y * cmd->dst_stride;
-        uint32_t soff = src.start_off + (uint32_t)y * cmd->src_stride;
+        uint32_t doff = dst->start_off + (uint32_t)y * cmd->dst_stride;
+        uint32_t soff = src->start_off + (uint32_t)y * cmd->src_stride;
         uint32_t rem = (uint32_t)cmd->w;
         while (rem > 0) {
             uint32_t dpo = doff & 0xFFFu;
@@ -230,8 +234,8 @@ static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
             uint32_t sn = (4096u - spo) >> 2;
             if (dn < n) n = dn;
             if (sn < n) n = sn;
-            uint32_t *drow = (uint32_t *)(dst.pages[doff >> 12].host + dpo);
-            const uint32_t *srow = (const uint32_t *)(src.pages[soff >> 12].host + spo);
+            uint32_t *drow = (uint32_t *)(dst->pages[doff >> 12].host + dpo);
+            const uint32_t *srow = (const uint32_t *)(src->pages[soff >> 12].host + spo);
             for (uint32_t x = 0; x < n; x++) {
                 uint32_t sp = srow[x];
                 uint32_t sa;
@@ -277,11 +281,11 @@ static bool hb_exec_blit_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
             rem -= n;
         }
     }
-    hb_mark_dirty(&dst);
+    hb_mark_dirty(dst);
     return true;
 }
 
-static bool hb_exec_quad_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
+static bool hb_exec_quad_2d(CmuHostBlitState *s, CPUState *cs, const CmuHostBlitCmd *cmd)
 {
     const int32_t tex_w = (int32_t)((uint32_t)cmd->p0 & 0xFFFFu);
     const int32_t tex_h = (int32_t)(((uint32_t)cmd->p0 >> 16) & 0xFFFFu);
@@ -317,9 +321,10 @@ static bool hb_exec_quad_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
     const uint64_t d_span  = (uint64_t)(cmd->h - 1) * cmd->dst_stride + (uint64_t)cmd->w * 4u;
     const uint64_t s_span  = (uint64_t)(tex_h - 1) * cmd->src_stride + (uint64_t)tex_w * src_bpp;
 
-    HbSurface dst, src;
-    if (!hb_map_surface(cs, cmd->dst_va + (uint32_t)d_start, (uint32_t)d_span, true, &dst) ||
-        !hb_map_surface(cs, cmd->src_va, (uint32_t)s_span, false, &src)) {
+    HbSurface *dst = &s->dst_surf;
+    HbSurface *src = &s->src_surf;
+    if (!hb_map_surface(cs, cmd->dst_va + (uint32_t)d_start, (uint32_t)d_span, true, dst) ||
+        !hb_map_surface(cs, cmd->src_va, (uint32_t)s_span, false, src)) {
         return false;
     }
 
@@ -335,8 +340,8 @@ static bool hb_exec_quad_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
         int32_t sy = v_fp >> 16;
         if (sy < 0) sy = 0;
         else if (sy >= tex_h) sy = tex_h - 1;
-        const uint32_t srow_off = src.start_off + (uint32_t)sy * cmd->src_stride;
-        uint32_t doff = dst.start_off + (uint32_t)y * cmd->dst_stride;
+        const uint32_t srow_off = src->start_off + (uint32_t)sy * cmd->src_stride;
+        uint32_t doff = dst->start_off + (uint32_t)y * cmd->dst_stride;
         int32_t u_fp = u0_fp;
         uint32_t rem = (uint32_t)cmd->w;
 
@@ -344,7 +349,7 @@ static bool hb_exec_quad_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
             uint32_t dpo = doff & 0xFFFu;
             uint32_t n = (4096u - dpo) >> 2;
             if (n > rem) n = rem;
-            uint32_t *drow = (uint32_t *)(dst.pages[doff >> 12].host + dpo);
+            uint32_t *drow = (uint32_t *)(dst->pages[doff >> 12].host + dpo);
 
             for (uint32_t x = 0; x < n; x++, u_fp += u_step) {
                 int32_t sx = u_fp >> 16;
@@ -355,10 +360,10 @@ static bool hb_exec_quad_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
                 if (dp4_mode) {
                     uint32_t mask;
                     if (src_1byte) {
-                        uint32_t bv = hb_read_u8(&src, srow_off + (uint32_t)sx);
+                        uint32_t bv = hb_read_u8(src, srow_off + (uint32_t)sx);
                         mask = CMU_HB_DIV255(bv * byte_w + byte_bias * 255u);
                     } else {
-                        uint32_t spix = hb_read_u32(&src, srow_off + (uint32_t)sx * 4u);
+                        uint32_t spix = hb_read_u32(src, srow_off + (uint32_t)sx * 4u);
                         uint32_t tr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
                         uint32_t tg = (spix >> 8) & 0xFFu;
                         uint32_t tb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
@@ -372,7 +377,7 @@ static bool hb_exec_quad_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
                     sb = CMU_HB_DIV255(cb_c * mask);
                     sa = CMU_HB_DIV255(ca * mask);
                 } else {
-                    uint32_t spix = hb_read_u32(&src, srow_off + (uint32_t)sx * 4u);
+                    uint32_t spix = hb_read_u32(src, srow_off + (uint32_t)sx * 4u);
                     sr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
                     sg = (spix >> 8) & 0xFFu;
                     sb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
@@ -420,11 +425,11 @@ static bool hb_exec_quad_2d(CPUState *cs, const CmuHostBlitCmd *cmd)
             rem -= n;
         }
     }
-    hb_mark_dirty(&dst);
+    hb_mark_dirty(dst);
     return true;
 }
 
-static bool hb_exec_memcpy(CPUState *cs, const CmuHostBlitCmd *cmd)
+static bool hb_exec_memcpy(CmuHostBlitState *s, CPUState *cs, const CmuHostBlitCmd *cmd)
 {
     const uint32_t n = (uint32_t)cmd->w;
     if (n == 0 || n > (CMU_HB_MAX_PAGES - 1u) * 4096u) {
@@ -436,13 +441,14 @@ static bool hb_exec_memcpy(CPUState *cs, const CmuHostBlitCmd *cmd)
     if (d0 < s1 && s0 < d1) {
         return false;
     }
-    HbSurface dst, src;
-    if (!hb_map_surface(cs, cmd->dst_va, n, true, &dst) ||
-        !hb_map_surface(cs, cmd->src_va, n, false, &src)) {
+    HbSurface *dst = &s->dst_surf;
+    HbSurface *src = &s->src_surf;
+    if (!hb_map_surface(cs, cmd->dst_va, n, true, dst) ||
+        !hb_map_surface(cs, cmd->src_va, n, false, src)) {
         return false;
     }
-    uint32_t doff = dst.start_off;
-    uint32_t soff = src.start_off;
+    uint32_t doff = dst->start_off;
+    uint32_t soff = src->start_off;
     uint32_t rem = n;
     while (rem > 0) {
         uint32_t dpo = doff & 0xFFFu;
@@ -450,39 +456,39 @@ static bool hb_exec_memcpy(CPUState *cs, const CmuHostBlitCmd *cmd)
         uint32_t chunk = rem;
         if (4096u - dpo < chunk) chunk = 4096u - dpo;
         if (4096u - spo < chunk) chunk = 4096u - spo;
-        memcpy(dst.pages[doff >> 12].host + dpo,
-               src.pages[soff >> 12].host + spo,
+        memcpy(dst->pages[doff >> 12].host + dpo,
+               src->pages[soff >> 12].host + spo,
                chunk);
         doff += chunk;
         soff += chunk;
         rem -= chunk;
     }
-    hb_mark_dirty(&dst);
+    hb_mark_dirty(dst);
     return true;
 }
 
-static bool hb_exec_memset(CPUState *cs, const CmuHostBlitCmd *cmd)
+static bool hb_exec_memset(CmuHostBlitState *s, CPUState *cs, const CmuHostBlitCmd *cmd)
 {
     const uint32_t n = (uint32_t)cmd->w;
     if (n == 0 || n > (CMU_HB_MAX_PAGES - 1u) * 4096u) {
         return false;
     }
-    HbSurface dst;
-    if (!hb_map_surface(cs, cmd->dst_va, n, true, &dst)) {
+    HbSurface *dst = &s->dst_surf;
+    if (!hb_map_surface(cs, cmd->dst_va, n, true, dst)) {
         return false;
     }
     const int byte_val = cmd->p0 & 0xFF;
-    uint32_t doff = dst.start_off;
+    uint32_t doff = dst->start_off;
     uint32_t rem = n;
     while (rem > 0) {
         uint32_t dpo = doff & 0xFFFu;
         uint32_t chunk = rem;
         if (4096u - dpo < chunk) chunk = 4096u - dpo;
-        memset(dst.pages[doff >> 12].host + dpo, byte_val, chunk);
+        memset(dst->pages[doff >> 12].host + dpo, byte_val, chunk);
         doff += chunk;
         rem -= chunk;
     }
-    hb_mark_dirty(&dst);
+    hb_mark_dirty(dst);
     return true;
 }
 
@@ -513,19 +519,19 @@ static void host_blit_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     bool ok = false;
     switch (cmd.op) {
     case CMU_HB_OP_FILL:
-        ok = hb_exec_fill(cs, &cmd);
+        ok = hb_exec_fill(s, cs, &cmd);
         break;
     case CMU_HB_OP_BLIT_2D:
-        ok = hb_exec_blit_2d(cs, &cmd);
+        ok = hb_exec_blit_2d(s, cs, &cmd);
         break;
     case CMU_HB_OP_QUAD_2D:
-        ok = hb_exec_quad_2d(cs, &cmd);
+        ok = hb_exec_quad_2d(s, cs, &cmd);
         break;
     case CMU_HB_OP_MEMCPY:
-        ok = hb_exec_memcpy(cs, &cmd);
+        ok = hb_exec_memcpy(s, cs, &cmd);
         break;
     case CMU_HB_OP_MEMSET:
-        ok = hb_exec_memset(cs, &cmd);
+        ok = hb_exec_memset(s, cs, &cmd);
         break;
     default:
         break;

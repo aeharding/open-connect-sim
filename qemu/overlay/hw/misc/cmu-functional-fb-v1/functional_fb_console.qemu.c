@@ -7,6 +7,9 @@
 #include "ui/console.h"
 #include "migration/vmstate.h"
 #include "functional_fb_console.qemu.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 typedef struct CmuFfbConsole {
     DeviceState parent_obj;
@@ -136,6 +139,23 @@ static void console_observe(void *opaque, const FfbView *v,
         if (!s->view.closing && !s->view.error && !s->reset_pending) {
             ++s->view.update_requests;
             dpy_gfx_update(s->con, 0, 0, FFB_WIDTH, FFB_HEIGHT);
+#ifdef __EMSCRIPTEN__
+            /* Push RGBA frame directly to browser JS canvas worker (zero VNC overhead). */
+            static uint8_t wasm_rgba[FFB_FRAME_BYTES];
+            for (uint32_t k = 0; k < npixels; ++k) {
+                uint32_t px = src32[k];
+                uint32_t off = k * 4u;
+                wasm_rgba[off + 0] = (uint8_t)((px >> 16) & 0xffu); /* R */
+                wasm_rgba[off + 1] = (uint8_t)((px >> 8) & 0xffu);  /* G */
+                wasm_rgba[off + 2] = (uint8_t)(px & 0xffu);         /* B */
+                wasm_rgba[off + 3] = 0xffu;                         /* A */
+            }
+            MAIN_THREAD_EM_ASM({
+                if (typeof Module !== 'undefined' && typeof Module.onCmuFrame === 'function') {
+                    Module.onCmuFrame(Number($0), $1, $2);
+                }
+            }, (uintptr_t)wasm_rgba, (int)FFB_WIDTH, (int)FFB_HEIGHT);
+#endif
         }
         s->busy = false;
     }

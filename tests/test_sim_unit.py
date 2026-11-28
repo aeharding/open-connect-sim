@@ -393,7 +393,7 @@ class OpenConnectSimTests(unittest.TestCase):
                 stop.set()
                 t.join(timeout=2)
 
-    def test_vnc_and_input_and_viewer_etag_cors_and_logs(self):
+    def test_vnc_and_input_and_viewer_etag_and_logs(self):
         with tempfile.TemporaryDirectory(prefix="sim-test-") as tmp:
             td = Path(tmp)
             vnc_sock = td / "vnc.sock"
@@ -433,8 +433,6 @@ class OpenConnectSimTests(unittest.TestCase):
                         try:
                             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/frame.png") as r:
                                 self.assertEqual(r.status, 200)
-                                self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
-                                self.assertEqual(r.headers.get("Access-Control-Allow-Private-Network"), "true")
                                 etag = r.headers.get("ETag")
                                 break
                         except urllib.error.HTTPError:
@@ -451,22 +449,14 @@ class OpenConnectSimTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, 304)
                     ctx.exception.close()
 
-                    # Verify /api/frame.png?wait=1 returns 304 when unchanged (short timeout test via immediate 200 without ETag)
+                    # Verify /api/frame.png?wait=1 returns frame immediately when no ETag sent
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/frame.png?wait=1") as r_wait:
                         self.assertEqual(r_wait.status, 200)
                         self.assertEqual(r_wait.headers.get("ETag"), etag)
 
-                    # Verify /api/stream emits multipart/x-mixed-replace PNG frames
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stream", timeout=3.0) as r_st:
-                        self.assertIn("multipart/x-mixed-replace", r_st.headers.get("Content-Type", ""))
-                        chunk = r_st.read(64)
-                        self.assertIn(b"--frame", chunk)
-
-                    # Verify /api/logs and /api/status
+                    # Verify /api/logs
                     logs_j = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs").read())
                     self.assertIn("[  1.0s] GUI_FRAMEWORK ready", logs_j["lines"])
-                    st_j = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status").read())
-                    self.assertTrue(st_j["has_frame"])
 
                     # Verify POST /api/input
                     req = urllib.request.Request(

@@ -4,157 +4,133 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>open-connect-sim — Mazda Connect CMU Simulator</title>
+<link rel="icon" href="data:," />
+<title>open-connect-sim</title>
+<script>
+  if (!window.crossOriginIsolated && 'serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('./coi-serviceworker.js').then((reg) => {
+      if (reg.active && !navigator.serviceWorker.controller) {
+        location.reload();
+      } else if (reg.installing) {
+        reg.installing.addEventListener('statechange', (e) => {
+          if (e.target.state === 'activated' && !window.crossOriginIsolated) {
+            location.reload();
+          }
+        });
+      }
+    }).catch(() => {});
+  }
+</script>
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-<div class="container">
-  <header class="hero">
-    <div class="hero-top">
-      <div>
-        <span class="badge">BYO-Firmware · AGPL-3.0 / GPL-2.0 · Zero OEM Bytes</span>
-        <h1>open-connect-sim</h1>
-        <p class="subtitle">
-          A fast, clean-room <strong>Mazda Connect CMU</strong> simulator running the real ARMv7 kernel,
-          Wayland compositor, <code>jciMMUI</code>, and Opera HMI under native <code>qemu-system-arm</code> —
-          with <strong>~1–2s live VM snapshot resume</strong>, touchscreen + Commander Knob input,
-          live guest <code>exec</code>/<code>push</code>, and CI integration tests for
-          <a href="https://github.com/aeharding/open-connect" target="_blank" rel="noopener">open-connect</a>.
-        </p>
-      </div>
-      <div class="hero-actions">
-        <a class="btn primary" href="#cockpit">Open Live Cockpit</a>
-        <a class="btn" href="https://github.com/aeharding/open-connect-sim" target="_blank" rel="noopener">GitHub Repo</a>
-      </div>
-    </div>
-    <div class="stats" id="perfStats">
-      <div class="stat"><div class="val">~1.3s</div><div class="lbl">Snapshot Resume</div></div>
-      <div class="stat"><div class="val">~0.29s</div><div class="lbl">Knob First Paint</div></div>
-      <div class="stat"><div class="val">30 fps</div><div class="lbl">Live Stream Viewer</div></div>
-      <div class="stat"><div class="val">0 B</div><div class="lbl">OEM Firmware in Repo</div></div>
-    </div>
-  </header>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="./">open-connect-sim</a>
+    <nav class="nav">
+      <a href="https://aeharding.github.io/open-connect/" target="_blank" rel="noopener">open-connect</a>
+      <a href="https://github.com/aeharding/open-connect-sim" target="_blank" rel="noopener">GitHub</a>
+      <button type="button" id="themeToggle" class="nav-btn" aria-label="Toggle color theme">Theme</button>
+    </nav>
+  </div>
+</header>
 
-  <section id="cockpit" class="card">
-    <div class="section-head">
-      <div>
-        <h2>Remote-Connect HTML5 Cockpit</h2>
-        <p class="muted">
-          Connect directly from this page to your local <code>cmu-sim run --web-port 8080</code>
-          (<code>http://127.0.0.1:8080</code> or an HTTPS-proxied LAN host) — no installs, zero cloud relay, 100% local traffic.
-        </p>
-      </div>
-      <div class="connect-bar">
-        <input id="backendUrl" type="url" value="http://127.0.0.1:8080" aria-label="Simulator URL" />
-        <button id="connectBtn" class="btn primary" type="button">Connect</button>
-        <span class="pill"><span class="dot" id="dot"></span><span id="state">Disconnected</span></span>
-      </div>
+<main class="page">
+  <section class="loader" aria-label="Firmware">
+    <div class="loader-fields">
+      <label class="file-field">
+        <span class="field-label">Kernel (<code>zImage</code>)</span>
+        <input id="kernelFile" type="file" />
+        <span id="kernelName" class="field-status">Not selected</span>
+      </label>
+      <label class="file-field">
+        <span class="field-label">Initramfs (<code>initramfs.cpio</code> or <code>.cpio.gz</code>)</span>
+        <input id="initrdFile" type="file" />
+        <span id="initrdName" class="field-status">Not selected</span>
+      </label>
     </div>
-
-    <div class="cockpit-grid">
-      <div class="bezel">
-        <div class="screen-wrap" id="screenWrap">
-          <img id="screen" width="800" height="480" alt="Mazda Connect CMU Display" />
-          <div class="screen-placeholder" id="placeholder">
-            <div class="ph-title">Mazda Connect 800×480 Display</div>
-            <div class="ph-sub">Start locally and click <strong>Connect</strong>:</div>
-            <pre>./cmu-sim run --snapshot homescreen.snap --web-port 8080</pre>
-          </div>
-        </div>
-        <div class="bezel-footer">
-          <span id="fps">0.0 upd/s</span>
-          <span id="coords">x:— y:—</span>
-          <span id="inputLog" class="accent-text">Ready</span>
-        </div>
-      </div>
-
-      <div class="controls">
-        <h3>Mazda Commander Knob</h3>
-        <div class="knob-grid">
-          <button type="button" data-key="ccw" title="Rotate CCW (N)">↺ CCW</button>
-          <button type="button" data-key="up" title="Tilt Up (↑)">▲</button>
-          <button type="button" data-key="cw" title="Rotate CW (M)">CW ↻</button>
-          <button type="button" data-key="left" title="Tilt Left (←)">◀</button>
-          <button type="button" class="primary" data-key="enter" title="Select (Enter)">SELECT</button>
-          <button type="button" data-key="right" title="Tilt Right (→)">▶</button>
-          <button type="button" data-key="back" title="Back (Backspace)">↩ Back</button>
-          <button type="button" data-key="down" title="Tilt Down (↓)">▼</button>
-          <button type="button" data-key="home" title="Home">⌂ Home</button>
-        </div>
-        <div class="row">
-          <button type="button" id="shotBtn">📷 Screenshot</button>
-          <button type="button" id="pingBtn">⚡ Ping</button>
-        </div>
-        <p class="hint">
-          <strong>Touch:</strong> click or drag on the 800×480 screen.<br />
-          <strong>Keys:</strong> <code>Arrows</code> tilt, <code>Enter</code> select,
-          <code>Backspace</code> back, <code>M</code>/<code>N</code> rotate CW/CCW.
-        </p>
-      </div>
+    <div class="loader-actions">
+      <button type="button" id="bootBtn" class="btn btn-primary" disabled>Boot</button>
+      <button type="button" id="stopBtn" class="btn" disabled>Stop</button>
+      <label class="check">
+        <input id="autoAgree" type="checkbox" checked />
+        <span>Auto-accept Disclaimer</span>
+      </label>
+      <span class="status-inline">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">Select local firmware files</span>
+      </span>
     </div>
-
-    <details class="console-box" id="consoleDetails">
-      <summary>Live Guest HMI / UART Console</summary>
-      <pre id="console">(connect to stream /api/logs...)</pre>
-    </details>
+    <p id="isolationWarn" class="warn-line hidden">
+      Waiting for cross-origin isolation (<code>SharedArrayBuffer</code>). Reload if it does not activate automatically.
+    </p>
   </section>
 
-  <section class="grid-2">
-    <div class="card">
-      <h2>Quick Start (BYO Firmware)</h2>
-      <pre class="code-block"># 1. Build QEMU (GPL-2.0) &amp; Mesa Softpipe + guest helpers
-./cmu-sim build-qemu
-./cmu-sim build-mesa --rootfs /path/to/your/cmu-rootfs
-
-# 2. Import your local firmware into an uncompressed cache
-./cmu-sim import --rootfs /path/to/your/cmu-rootfs --kernel /path/to/zImage
-
-# 3. Boot once &amp; save a live 5-icon Home Screen snapshot
-./cmu-sim run --save-snapshot homescreen.snap --web-port 8080
-
-# 4. Instant ~1-2s resume + live hot-push for open-connect dev
-./cmu-sim run --snapshot homescreen.snap --web-port 8080
-./cmu-sim push ./my-mod /jci/gui/apps/_openconnect
-./cmu-sim exec "ls -la /jci/gui/apps/_openconnect"</pre>
+  <section class="workbench">
+    <div class="display-col">
+      <div class="display-frame" id="displayFrame">
+        <canvas id="screen" width="800" height="480"></canvas>
+        <div class="display-empty" id="displayEmpty">
+          <div class="empty-title">800 × 480</div>
+          <div class="empty-sub">Load local <code>zImage</code> and <code>initramfs.cpio</code> above to boot in WebAssembly.</div>
+        </div>
+      </div>
+      <div class="display-bar">
+        <span id="fps">0.0 fps</span>
+        <span id="coords">x: — y: —</span>
+        <span id="inputStatus">Idle</span>
+      </div>
     </div>
 
-    <div class="card">
-      <h2>Browser WASM Capability Check</h2>
-      <p class="muted">
-        <code>open-connect-sim</code> pins <code>ktock/qemu-wasm</code> as its upstream QEMU base.
-        Client-side in-browser WASM execution is on the roadmap — below is your browser's live preflight status:
+    <aside class="controls-col" aria-label="Commander Knob">
+      <h2 class="controls-title">Commander Knob</h2>
+      <div class="knob-grid">
+        <button type="button" class="btn" data-key="ccw" title="Rotate CCW (N)">CCW</button>
+        <button type="button" class="btn" data-key="up" title="Tilt Up (Arrow Up)">Up</button>
+        <button type="button" class="btn" data-key="cw" title="Rotate CW (M)">CW</button>
+        <button type="button" class="btn" data-key="left" title="Tilt Left (Arrow Left)">Left</button>
+        <button type="button" class="btn btn-primary" data-key="enter" title="Select (Enter)">Select</button>
+        <button type="button" class="btn" data-key="right" title="Tilt Right (Arrow Right)">Right</button>
+        <button type="button" class="btn" data-key="back" title="Back (Backspace)">Back</button>
+        <button type="button" class="btn" data-key="down" title="Tilt Down (Arrow Down)">Down</button>
+        <button type="button" class="btn" data-key="home" title="Home">Home</button>
+      </div>
+      <div class="utility-row">
+        <button type="button" class="btn" id="shotBtn" disabled>Save PNG</button>
+        <button type="button" class="btn" id="clearCacheBtn">Clear cache</button>
+      </div>
+      <p class="controls-note">
+        Click or drag on the display for touch. Keyboard: arrows tilt, <code>Enter</code> select,
+        <code>Backspace</code> back, <code>M</code> / <code>N</code> rotate.
       </p>
-      <ul class="preflight" id="wasmPreflight">
-        <li>Checking browser capabilities...</li>
-      </ul>
-      <p class="hint">
-        <strong>Roadmap to full in-browser BYO-firmware WASM:</strong>
-        (1) validate <code>-m 512</code> guest RAM budget to fit Emscripten's 2 GiB SharedArrayBuffer cap,
-        (2) add an Emscripten canvas/UART2 bridge (GPL-2.0-or-later) to <code>functional_fb_console</code>,
-        (3) make device <code>VMState</code> structs portable across x86_64↔wasm64 snapshots, and
-        (4) serve with subpath-scoped COOP/COEP isolation Service Worker + full GPLv2 source bundle.
+    </aside>
+  </section>
+
+  <details class="drawer" id="consoleBox">
+    <summary>Serial console (UART1)</summary>
+    <pre id="consoleLog">Waiting for boot...</pre>
+  </details>
+
+  <details class="drawer">
+    <summary>Preparing firmware files</summary>
+    <div class="drawer-body">
+      <p>
+        Everything runs locally in your browser via WebAssembly <code>qemu-system-arm</code>; firmware files are cached
+        in IndexedDB and never uploaded. Build a prepared <code>initramfs.cpio</code> once with the CLI:
       </p>
+      <pre><code>./cmu-sim build-mesa --rootfs /path/to/cmu-rootfs
+./cmu-sim import --rootfs /path/to/cmu-rootfs --kernel /path/to/zImage</code></pre>
     </div>
-  </section>
+  </details>
+</main>
 
-  <section class="card">
-    <h2>Python CI Integration Test Harness (<code>SimHarness</code>)</h2>
-    <pre class="code-block">from cmu_sim.harness import SimHarness
+<footer class="footer">
+  <div class="footer-inner">
+    <span>open-connect-sim · <code>AGPL-3.0-or-later</code> · QEMU WASM: <code>GPL-2.0-or-later</code></span>
+    <a href="https://github.com/aeharding/open-connect-sim/tree/main/qemu" target="_blank" rel="noopener">QEMU WASM source</a>
+  </div>
+</footer>
 
-with SimHarness.from_snapshot("homescreen.snap", failure_artifact_dir="artifacts") as cmu:
-    sha0 = cmu.screen_hash()
-    cmu.key("cw")
-    cmu.wait_for_screen_change(sha0, timeout=10.0)
-    cmu.wait_for_log("Navigation", timeout=10.0)
-    res = cmu.exec("ls /jci/gui/apps")
-    assert res.returncode == 0</pre>
-  </section>
-
-  <footer>
-    <span><strong>open-connect-sim</strong> — Simulator &amp; CLI: <code>AGPL-3.0-or-later</code> · QEMU board/devices: <code>GPL-2.0-or-later</code></span>
-    <span>Zero OEM binaries or URLs hosted. Bring your own legally obtained firmware locally.</span>
-  </footer>
-</div>
-<script src="app.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>
