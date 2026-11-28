@@ -35,9 +35,7 @@ const PRUNE_PREFIXES = [
   'jci/gui/apps/dab',
   'usr/lib/gstreamer-0.10',
   'usr/lib/imx-mm',
-  'usr/lib/gconv',
   'usr/lib/libavcodec.so.54.86.100',
-  'usr/share/X11',
   'usr/share/i18n',
   'usr/share/locale',
   'usr/share/zoneinfo',
@@ -331,8 +329,8 @@ function buildLeanSmConf(xmlText, operaSettleSec = 2) {
 
   const svcsEl = root.querySelector('services');
   if (!svcsEl) throw new Error('sm.conf missing <services> element');
-  svcsEl.setAttribute('ping_timeout', '120000');
-  svcsEl.setAttribute('start_timeout', '240000');
+  svcsEl.setAttribute('ping_timeout', '300000');
+  svcsEl.setAttribute('start_timeout', '600000');
   svcsEl.setAttribute('reset_board', 'no');
 
   const gate = doc.createElement('service');
@@ -346,7 +344,7 @@ function buildLeanSmConf(xmlText, operaSettleSec = 2) {
     retry_count: '0',
     exit_allowed: 'yes',
     started_after_exit_allowed: 'yes',
-    args: `120 /tmp/opera_ready_flag ${operaSettleSec}`,
+    args: `300 /tmp/opera_ready_flag ${operaSettleSec}`,
   })) {
     gate.setAttribute(k, v);
   }
@@ -802,6 +800,18 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
       } else if (rel === 'jci/sm/sm.conf') {
         data = textEnc.encode(buildLeanSmConf(textDec.decode(data), 2));
         sawSmConf = true;
+      } else if (rel === 'jci/integration/config-mfg-bak/passwd') {
+        if (!seenDirs.has('config-mfg')) {
+          seenDirs.add('config-mfg');
+          cpio.addEntry('config-mfg', 0o040755, 0, 0, 0, null);
+        }
+        cpio.addEntry('config-mfg/passwd', 0o100644, 0, 0, mtime, data);
+      } else if (rel === 'jci/integration/config-mfg-bak/fgsn.dat') {
+        if (!seenDirs.has('config-mfg')) {
+          seenDirs.add('config-mfg');
+          cpio.addEntry('config-mfg', 0o040755, 0, 0, 0, null);
+        }
+        cpio.addEntry('config-mfg/fgsn.dat', 0o100644, 0, 0, mtime, data);
       }
       cpio.addEntry(rel, 0o100000 | (mode || 0o644), uid, gid, mtime, data);
       fileCount++;

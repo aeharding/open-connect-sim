@@ -41,7 +41,7 @@ themeToggle.addEventListener('click', () => {
 });
 
 // IndexedDB local cache so users only unpack .up once per browser
-const DB_NAME = 'open-connect-sim-fw';
+const DB_NAME = 'open-connect-sim-fw-v2';
 const STORE = 'files';
 
 function openDb() {
