@@ -1,0 +1,140 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<link rel="icon" href="data:," />
+<title>open-connect-sim</title>
+<script>
+  if (!window.crossOriginIsolated && 'serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('./coi-serviceworker.js').then((reg) => {
+      if (reg.active && !navigator.serviceWorker.controller) {
+        location.reload();
+      } else if (reg.installing) {
+        reg.installing.addEventListener('statechange', (e) => {
+          if (e.target.state === 'activated' && !window.crossOriginIsolated) {
+            location.reload();
+          }
+        });
+      }
+    }).catch(() => {});
+  }
+</script>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="./">open-connect-sim</a>
+    <nav class="nav">
+      <a href="https://aeharding.github.io/open-connect/" target="_blank" rel="noopener">open-connect</a>
+      <a href="https://github.com/aeharding/open-connect-sim" target="_blank" rel="noopener">GitHub</a>
+      <button type="button" id="themeToggle" class="nav-btn" aria-label="Toggle color theme">Theme</button>
+    </nav>
+  </div>
+</header>
+
+<main class="page">
+  <section class="loader" aria-label="Firmware">
+    <div class="loader-primary">
+      <label class="file-field">
+        <span class="field-label">Mazda Connect firmware (<code>.up</code>)</span>
+        <input id="upFile" type="file" accept=".up" />
+        <span id="upStatus" class="field-status">Not loaded — files stay locally in your browser</span>
+      </label>
+      <div class="loader-actions">
+        <button type="button" id="bootBtn" class="btn btn-primary" disabled>Boot</button>
+        <button type="button" id="stopBtn" class="btn" disabled>Stop</button>
+        <label class="check">
+          <input id="autoAgree" type="checkbox" checked />
+          <span>Auto-accept Disclaimer</span>
+        </label>
+        <span class="status-inline">
+          <span class="status-dot" id="statusDot"></span>
+          <span id="statusText">Select a Mazda .up firmware file</span>
+        </span>
+      </div>
+    </div>
+    <div id="progressWrap" class="progress-wrap hidden">
+      <div class="progress-track"><div id="progressBar" class="progress-bar"></div></div>
+    </div>
+    <p id="isolationWarn" class="warn-line hidden">
+      Waiting for cross-origin isolation (<code>SharedArrayBuffer</code>). Reload if it does not activate automatically.
+    </p>
+  </section>
+
+  <section class="workbench">
+    <div class="display-col">
+      <div class="display-frame" id="displayFrame">
+        <canvas id="screen" width="800" height="480"></canvas>
+        <div class="display-empty" id="displayEmpty">
+          <div class="empty-title">800 × 480</div>
+          <div class="empty-sub">Drop or select a Mazda <code>.up</code> update package above to boot in WebAssembly.</div>
+        </div>
+      </div>
+      <div class="display-bar">
+        <span id="fps">0.0 fps</span>
+        <span id="coords">x: — y: —</span>
+        <span id="inputStatus">Idle</span>
+      </div>
+    </div>
+
+    <aside class="controls-col" aria-label="Commander Knob">
+      <h2 class="controls-title">Commander Knob</h2>
+      <div class="knob-grid">
+        <button type="button" class="btn" data-key="ccw" title="Rotate CCW (N)">CCW</button>
+        <button type="button" class="btn" data-key="up" title="Tilt Up (Arrow Up)">Up</button>
+        <button type="button" class="btn" data-key="cw" title="Rotate CW (M)">CW</button>
+        <button type="button" class="btn" data-key="left" title="Tilt Left (Arrow Left)">Left</button>
+        <button type="button" class="btn btn-primary" data-key="enter" title="Select (Enter)">Select</button>
+        <button type="button" class="btn" data-key="right" title="Tilt Right (Arrow Right)">Right</button>
+        <button type="button" class="btn" data-key="back" title="Back (Backspace)">Back</button>
+        <button type="button" class="btn" data-key="down" title="Tilt Down (Arrow Down)">Down</button>
+        <button type="button" class="btn" data-key="home" title="Home">Home</button>
+      </div>
+      <div class="utility-row">
+        <button type="button" class="btn" id="shotBtn" disabled>Save PNG</button>
+        <button type="button" class="btn" id="clearCacheBtn">Clear cache</button>
+      </div>
+      <p class="controls-note">
+        Click or drag on the display for touch. Keyboard: arrows tilt, <code>Enter</code> select,
+        <code>Backspace</code> back, <code>M</code> / <code>N</code> rotate.
+      </p>
+    </aside>
+  </section>
+
+  <details class="drawer" id="consoleBox">
+    <summary>Serial console (UART1)</summary>
+    <pre id="consoleLog">Waiting for boot...</pre>
+  </details>
+
+  <details class="drawer">
+    <summary>Advanced: custom kernel / initramfs</summary>
+    <div class="drawer-body">
+      <div class="loader-fields">
+        <label class="file-field">
+          <span class="field-label">Kernel (<code>zImage</code>)</span>
+          <input id="kernelFile" type="file" />
+          <span id="kernelName" class="field-status">Not selected</span>
+        </label>
+        <label class="file-field">
+          <span class="field-label">Initramfs (<code>initramfs.cpio</code> or <code>.cpio.gz</code>)</span>
+          <input id="initrdFile" type="file" />
+          <span id="initrdName" class="field-status">Not selected</span>
+        </label>
+      </div>
+    </div>
+  </details>
+</main>
+
+<footer class="footer">
+  <div class="footer-inner">
+    <span>open-connect-sim · <code>AGPL-3.0-or-later</code> · QEMU WASM: <code>GPL-2.0-or-later</code></span>
+    <a href="https://github.com/aeharding/open-connect-sim/tree/main/qemu" target="_blank" rel="noopener">QEMU WASM source</a>
+  </div>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
