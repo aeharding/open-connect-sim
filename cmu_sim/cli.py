@@ -4,18 +4,19 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Optional
 
 from . import __version__
-from .firmware import import_firmware
+from .exec_client import ExecAgentClient
+from .firmware import import_firmware, sha256_file
 from .input_client import InputBridgeClient
 from .paths import SimPaths, default_state_dir, repo_root
 from .qmp import QmpClient
@@ -24,21 +25,39 @@ from .viewer import start_viewer_server
 from .vnc import capture_screenshot
 
 
-def _download_verified(url: str, dst: Path, expected_sha256: str) -> None:
+def _download_verified(url: str, dst: Path, expected_sha256: str, timeout: float = 60.0) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.is_file():
-        h = hashlib.sha256(dst.read_bytes()).hexdigest()
-        if h == expected_sha256:
+        if sha256_file(dst) == expected_sha256:
             return
         dst.unlink()
     print(f"Downloading {dst.name} ...", flush=True)
     tmp = dst.with_suffix(dst.suffix + ".part")
-    urllib.request.urlretrieve(url, tmp)
-    got = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    req = urllib.request.Request(url, headers={"User-Agent": f"open-connect-sim/{__version__}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as out_f:
+        shutil.copyfileobj(resp, out_f, 1024 * 1024)
+    got = sha256_file(tmp)
     if got != expected_sha256:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"SHA-256 mismatch for {dst.name}: got {got}, expected {expected_sha256}")
     os.replace(tmp, dst)
+
+
+def _session_meta(paths: SimPaths, name: str) -> dict:
+    meta = paths.runs_dir / name / "session.json"
+    if meta.is_file():
+        try:
+            return json.loads(meta.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def _control_dir(paths: SimPaths, name: str) -> Path:
+    meta = _session_meta(paths, name)
+    if meta.get("control_dir"):
+        return Path(meta["control_dir"])
+    return paths.runs_dir / name / "control"
 
 
 def cmd_import(args: argparse.Namespace, paths: SimPaths) -> int:
@@ -75,6 +94,7 @@ def cmd_build_mesa(args: argparse.Namespace, paths: SimPaths) -> int:
     subprocess.check_call(
         [
             "docker", "run", "--rm",
+            "-u", f"{os.getuid()}:{os.getgid()}",
             "-v", f"{work}:/work",
             "-v", f"{rootfs}:/ro_rootfs:ro",
             "-v", f"{guest_dir}:/guest_src:ro",
@@ -138,49 +158,113 @@ def cmd_run(args: argparse.Namespace, paths: SimPaths) -> int:
 
 
 def cmd_input(args: argparse.Namespace, paths: SimPaths) -> int:
-    sock = args.socket or str(paths.runs_dir / args.name / "control" / "input.sock")
+    sock = args.socket or str(_control_dir(paths, args.name) / "input.sock")
     client = InputBridgeClient(sock)
     if args.action == "ping":
         ok = client.ping()
         print("PONG" if ok else "TIMEOUT")
         return 0 if ok else 1
     if args.action == "tap":
-        print(client.tap(int(args.params[0]), int(args.params[1])))
+        if len(args.params) != 2:
+            print("Usage: cmu-sim input tap <x> <y>", file=sys.stderr)
+            return 2
+        try:
+            x, y = int(args.params[0]), int(args.params[1])
+        except ValueError:
+            print("tap coordinates must be integers", file=sys.stderr)
+            return 2
+        print(client.tap(x, y))
         return 0
     if args.action == "key":
+        if len(args.params) != 1:
+            print("Usage: cmu-sim input key <name|keycode>", file=sys.stderr)
+            return 2
         print(client.key(args.params[0]))
         return 0
     if args.action == "raw":
+        if not args.params:
+            print("Usage: cmu-sim input raw <command...>", file=sys.stderr)
+            return 2
         print(client.send_raw(" ".join(args.params)))
         return 0
     raise ValueError(f"Unsupported input action: {args.action}")
 
 
+def cmd_exec(args: argparse.Namespace, paths: SimPaths) -> int:
+    sock = args.socket or str(_control_dir(paths, args.name) / "exec.sock")
+    client = ExecAgentClient(sock)
+    command = " ".join(args.cmd)
+    res = client.exec(command, timeout=args.timeout)
+    if res.output:
+        sys.stdout.write(res.output)
+        if not res.output.endswith("\n"):
+            sys.stdout.write("\n")
+    return res.returncode
+
+
+def cmd_push(args: argparse.Namespace, paths: SimPaths) -> int:
+    sock = args.socket or str(_control_dir(paths, args.name) / "exec.sock")
+    client = ExecAgentClient(sock)
+    src = Path(args.src).resolve()
+    if src.is_dir():
+        n = client.push_dir(src, args.dst)
+        print(f"Hot-pushed {n} files from {src} -> {args.dst}")
+    elif src.is_file():
+        dst = args.dst
+        if dst.endswith("/"):
+            dst = dst + src.name
+        nbytes = client.push_file(src, dst)
+        print(f"Hot-pushed {src} -> {dst} ({nbytes} bytes)")
+    else:
+        print(f"Source path not found: {src}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_pull(args: argparse.Namespace, paths: SimPaths) -> int:
+    sock = args.socket or str(_control_dir(paths, args.name) / "exec.sock")
+    client = ExecAgentClient(sock)
+    data = client.read_bytes(args.src)
+    dst = Path(args.dst).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(data)
+    print(f"Pulled {args.src} -> {dst} ({len(data)} bytes)")
+    return 0
+
+
 def cmd_screenshot(args: argparse.Namespace, paths: SimPaths) -> int:
-    vnc = args.vnc or str(paths.runs_dir / args.name / "control" / "vnc.sock")
+    vnc = args.vnc or str(_control_dir(paths, args.name) / "vnc.sock")
     w, h, nz, dg = capture_screenshot(vnc, args.output)
     print(f"Saved {args.output} ({w}x{h} nonzero_rgb={nz} sha={dg})")
     return 0
 
 
 def cmd_snapshot_save(args: argparse.Namespace, paths: SimPaths) -> int:
-    qmp_sock = args.qmp or str(paths.runs_dir / args.name / "control" / "qmp.sock")
+    ctrl = _control_dir(paths, args.name)
+    qmp_sock = args.qmp or str(ctrl / "qmp.sock")
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with QmpClient(qmp_sock, timeout=30.0) as qmp:
-        info = qmp.save_snapshot_file(f"file:{out_path}", wait_timeout=120.0)
+    meta = _session_meta(paths, args.name)
+    if meta.get("docker_image") and not args.qmp:
+        staging = ctrl / ".snapshot.tmp"
+        staging.unlink(missing_ok=True)
+        with QmpClient(qmp_sock, timeout=30.0) as qmp:
+            info = qmp.save_snapshot_file("file:/control/.snapshot.tmp", wait_timeout=120.0)
+        shutil.move(str(staging), str(out_path))
+    else:
+        with QmpClient(qmp_sock, timeout=30.0) as qmp:
+            info = qmp.save_snapshot_file(f"file:{out_path}", wait_timeout=120.0)
     print(f"Snapshot saved to {out_path} ({out_path.stat().st_size / 1024 / 1024:.1f} MiB, status={info.get('status')})")
     return 0
 
 
 def cmd_viewer(args: argparse.Namespace, paths: SimPaths) -> int:
-    ctrl = paths.runs_dir / args.name / "control"
+    ctrl = _control_dir(paths, args.name)
     vnc = args.vnc or str(ctrl / "vnc.sock")
     inp = args.input_sock or str(ctrl / "input.sock")
     server, cache = start_viewer_server(vnc, inp, host=args.host, port=args.port)
     print(f"HTML5 viewer listening at http://{args.host}:{args.port}/ (Ctrl-C to stop)", flush=True)
     try:
-        import time
         while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
@@ -188,6 +272,7 @@ def cmd_viewer(args: argparse.Namespace, paths: SimPaths) -> int:
     finally:
         cache.stop()
         server.shutdown()
+        server.server_close()
     return 0
 
 
@@ -197,13 +282,17 @@ def cmd_doctor(args: argparse.Namespace, paths: SimPaths) -> int:
         "firmware_base_cpio": paths.base_cpio.is_file(),
         "firmware_kernel": paths.kernel.is_file(),
         "mesa_swrast_dri": (paths.mesa_stage / "lib/dri/swrast_dri.so").is_file(),
+        "guest_viv2d_fast": (paths.mesa_stage / "lib/libcmu-viv2d-fast.so").is_file(),
         "guest_mmui_nowatchdog": (paths.mesa_stage / "lib/libcmu-mmui-nowatchdog.so").is_file(),
         "guest_input_bridge": (paths.mesa_stage / "bin/cmu-input-bridge").is_file(),
         "guest_wait_opera": (paths.mesa_stage / "bin/cmu-wait-opera").is_file(),
+        "guest_exec_agent": (paths.mesa_stage / "bin/cmu-exec-agent").is_file(),
         "qemu_system_arm": paths.qemu_bin.is_file(),
         "docker_available": shutil.which("docker") is not None,
     }
     print(json.dumps(checks, indent=2))
+    if args.strict and not all(v for k, v in checks.items() if k != "state_dir"):
+        return 1
     return 0
 
 
@@ -231,7 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Boot CMU simulator (cold boot or instant snapshot restore)")
     p_run.add_argument("--name", default="default", help="Session name under runs/")
     p_run.add_argument("--mod-dir", help="Host directory overlaid onto guest rootfs (e.g. open-connect app)")
-    p_run.add_argument("--snapshot", help="Restore live VM snapshot file (~2s resume)")
+    p_run.add_argument("--snapshot", help="Restore live VM snapshot file (~1-2s resume)")
     p_run.add_argument("--save-snapshot", help="Auto-save live VM snapshot once Home Screen is ready")
     p_run.add_argument("--web-port", type=int, default=8080, help="Built-in HTML5 viewer port (default: 8080)")
     p_run.add_argument("--web-host", default="127.0.0.1", help="HTML5 viewer bind address")
@@ -239,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-auto-agree", action="store_true", help="Do not auto-accept Disclaimer screen")
     p_run.add_argument("--cpus", type=int, default=2)
     p_run.add_argument("--ram-mb", type=int, default=2048)
-    p_run.add_argument("--opera-settle-sec", type=int, default=10)
+    p_run.add_argument("--opera-settle-sec", type=int, default=2)
     p_run.add_argument("--docker-image", help="Run QEMU inside a Docker container image instead of directly on host")
     p_run.add_argument("--timeout", type=float, help="Auto-stop after N seconds (useful for CI)")
     p_run.add_argument("--screenshot", help="Save a PNG screenshot on snapshot restore/save")
@@ -250,6 +339,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--socket", help="Explicit input.sock path")
     p_in.add_argument("action", choices=["ping", "tap", "key", "raw"])
     p_in.add_argument("params", nargs="*")
+
+    p_ex = sub.add_parser("exec", help="Execute a shell command inside a live running CMU simulator")
+    p_ex.add_argument("--name", default="default")
+    p_ex.add_argument("--socket", help="Explicit exec.sock path")
+    p_ex.add_argument("--timeout", type=float, default=30.0)
+    p_ex.add_argument("cmd", nargs="+", help="Shell command to execute inside guest")
+
+    p_pu = sub.add_parser("push", help="Hot-push a local file or directory into a live running CMU simulator")
+    p_pu.add_argument("--name", default="default")
+    p_pu.add_argument("--socket", help="Explicit exec.sock path")
+    p_pu.add_argument("src", help="Local file or directory path")
+    p_pu.add_argument("dst", nargs="?", default="/", help="Guest destination path (default: / for directories)")
+
+    p_pl = sub.add_parser("pull", help="Pull a file from a live running CMU simulator")
+    p_pl.add_argument("--name", default="default")
+    p_pl.add_argument("--socket", help="Explicit exec.sock path")
+    p_pl.add_argument("src", help="Guest source file path")
+    p_pl.add_argument("dst", help="Local destination file path")
 
     p_ss = sub.add_parser("screenshot", help="Capture 800x480 PNG screenshot from a running simulator")
     p_ss.add_argument("--name", default="default")
@@ -268,7 +375,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_vw.add_argument("--host", default="127.0.0.1")
     p_vw.add_argument("--port", type=int, default=8080)
 
-    sub.add_parser("doctor", help="Check installed simulator components and firmware cache")
+    p_doc = sub.add_parser("doctor", help="Check installed simulator components and firmware cache")
+    p_doc.add_argument("--strict", action="store_true", help="Exit 1 if any check is false")
     return p
 
 
@@ -284,6 +392,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "build-qemu": cmd_build_qemu,
         "run": cmd_run,
         "input": cmd_input,
+        "exec": cmd_exec,
+        "push": cmd_push,
+        "pull": cmd_pull,
         "screenshot": cmd_screenshot,
         "snapshot-save": cmd_snapshot_save,
         "viewer": cmd_viewer,

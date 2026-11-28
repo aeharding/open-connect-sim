@@ -8,6 +8,8 @@ import socket
 import time
 from typing import Any
 
+from .unix_sock import connect_unix
+
 
 class QmpClient:
     """Line-delimited JSON QMP client over a UNIX domain socket."""
@@ -19,13 +21,14 @@ class QmpClient:
         self._buf = bytearray()
 
     def connect(self) -> dict[str, Any]:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
-        s.connect(self.sock_path)
-        self.sock = s
-        greeting = self._read_msg()
-        self.execute("qmp_capabilities")
-        return greeting
+        self.sock = connect_unix(self.sock_path, self.timeout)
+        try:
+            greeting = self._read_msg()
+            self.execute("qmp_capabilities")
+            return greeting
+        except Exception:
+            self.close()
+            raise
 
     def _read_msg(self) -> dict[str, Any]:
         assert self.sock is not None
@@ -59,24 +62,27 @@ class QmpClient:
         """Pause VM, migrate full RAM + device state to a file/exec URI, and resume."""
         self.execute("stop")
         try:
-            self.execute("migrate-set-parameters", {"max-bandwidth": 4 * 1024 * 1024 * 1024})
-        except Exception:
-            pass
-        self.execute("migrate", {"uri": uri})
-        deadline = time.monotonic() + wait_timeout
-        info: dict[str, Any] = {}
-        while time.monotonic() < deadline:
-            info = self.execute("query-migrate")
-            status = info.get("status")
-            if status == "completed":
-                break
-            if status in ("failed", "cancelled"):
-                raise RuntimeError(f"Snapshot migration {status}: {info}")
-            time.sleep(0.1)
-        else:
+            try:
+                self.execute("migrate-set-parameters", {"max-bandwidth": 4 * 1024 * 1024 * 1024})
+            except Exception:
+                pass
+            self.execute("migrate", {"uri": uri})
+            deadline = time.monotonic() + wait_timeout
+            info: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                info = self.execute("query-migrate")
+                status = info.get("status")
+                if status == "completed":
+                    return info
+                if status in ("failed", "cancelled"):
+                    raise RuntimeError(f"Snapshot migration {status}: {info}")
+                time.sleep(0.1)
             raise TimeoutError(f"Snapshot migration timed out: {info}")
-        self.execute("cont")
-        return info
+        finally:
+            try:
+                self.execute("cont")
+            except Exception:
+                pass
 
     def close(self) -> None:
         if self.sock is not None:

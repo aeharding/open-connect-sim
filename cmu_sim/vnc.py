@@ -10,6 +10,8 @@ import zlib
 from pathlib import Path
 from typing import Tuple
 
+from .unix_sock import connect_unix
+
 
 def _recvn(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
@@ -33,56 +35,72 @@ class VncClient:
         self._rgb = bytearray()
 
     def connect(self) -> Tuple[int, int]:
-        if ":" in self.target and not self.target.startswith("/"):
-            host, port_s = self.target.rsplit(":", 1)
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        is_tcp = False
+        host, port = "", 0
+        if self.target.startswith("tcp://"):
+            hp = self.target[len("tcp://") :]
+            host, port_s = hp.rsplit(":", 1)
+            host = host.strip("[]") or "127.0.0.1"
+            port = int(port_s)
+            is_tcp = True
+        elif ":" in self.target and "/" not in self.target:
+            h, port_s = self.target.rsplit(":", 1)
+            if port_s.isdigit():
+                host = h.strip("[]") or "127.0.0.1"
+                port = int(port_s)
+                is_tcp = True
+
+        if is_tcp:
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            s = socket.socket(family, socket.SOCK_STREAM)
             s.settimeout(self.timeout)
-            s.connect((host or "127.0.0.1", int(port_s)))
+            s.connect((host, port))
         else:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(self.timeout)
-            s.connect(self.target)
+            s = connect_unix(self.target, self.timeout)
         self.sock = s
+        try:
+            # ProtocolVersion handshake
+            _recvn(s, 12)
+            s.sendall(b"RFB 003.008\n")
+            ntypes = _recvn(s, 1)[0]
+            if ntypes == 0:
+                rlen = struct.unpack(">I", _recvn(s, 4))[0]
+                raise RuntimeError(f"VNC server refused connection: {_recvn(s, rlen)!r}")
+            types = _recvn(s, ntypes)
+            if 1 not in types:
+                raise RuntimeError(f"VNC server does not offer None security (types={list(types)})")
+            s.sendall(b"\x01")
+            status = struct.unpack(">I", _recvn(s, 4))[0]
+            if status != 0:
+                raise RuntimeError(f"VNC security handshake failed: {status}")
 
-        # ProtocolVersion handshake
-        _recvn(s, 12)
-        s.sendall(b"RFB 003.008\n")
-        ntypes = _recvn(s, 1)[0]
-        if ntypes == 0:
-            rlen = struct.unpack(">I", _recvn(s, 4))[0]
-            raise RuntimeError(f"VNC server refused connection: {_recvn(s, rlen)!r}")
-        types = _recvn(s, ntypes)
-        if 1 not in types:
-            raise RuntimeError(f"VNC server does not offer None security (types={list(types)})")
-        s.sendall(b"\x01")
-        status = struct.unpack(">I", _recvn(s, 4))[0]
-        if status != 0:
-            raise RuntimeError(f"VNC security handshake failed: {status}")
+            # ClientInit (shared=1)
+            s.sendall(b"\x01")
+            init = _recvn(s, 24)
+            self.width, self.height = struct.unpack(">HH", init[:4])
+            name_len = struct.unpack(">I", init[20:24])[0]
+            _recvn(s, name_len)
 
-        # ClientInit (shared=1)
-        s.sendall(b"\x01")
-        init = _recvn(s, 24)
-        self.width, self.height = struct.unpack(">HH", init[:4])
-        name_len = struct.unpack(">I", init[20:24])[0]
-        _recvn(s, name_len)
-
-        # Request 32-bit BGRX pixel format (little-endian) + Raw encoding (0)
-        s.sendall(
-            struct.pack(
-                ">BBBBBBBBHHHBBBxxx",
-                0,   # SetPixelFormat
-                0, 0, 0,
-                32,  # bits-per-pixel
-                24,  # depth
-                0,   # big-endian = false
-                1,   # true-color = true
-                255, 255, 255,  # max R, G, B
-                16, 8, 0,       # shift R, G, B (BGRX memory order)
+            # Request 32-bit BGRX pixel format (little-endian) + Raw encoding (0)
+            s.sendall(
+                struct.pack(
+                    ">BBBBBBBBHHHBBBxxx",
+                    0,   # SetPixelFormat
+                    0, 0, 0,
+                    32,  # bits-per-pixel
+                    24,  # depth
+                    0,   # big-endian = false
+                    1,   # true-color = true
+                    255, 255, 255,  # max R, G, B
+                    16, 8, 0,       # shift R, G, B (BGRX memory order)
+                )
             )
-        )
-        s.sendall(struct.pack(">BBHi", 2, 0, 1, 0))  # SetEncodings: Raw (0)
-        self._rgb = bytearray(self.width * self.height * 3)
-        return self.width, self.height
+            s.sendall(struct.pack(">BBHi", 2, 0, 1, 0))  # SetEncodings: Raw (0)
+            self._rgb = bytearray(self.width * self.height * 3)
+            return self.width, self.height
+        except Exception:
+            self.close()
+            raise
 
     def grab_rgb(self, incremental: bool = False) -> bytes:
         if self.sock is None:
@@ -101,6 +119,8 @@ class VncClient:
                     rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _recvn(s, 12))
                     if enc != 0:
                         raise RuntimeError(f"Unexpected VNC encoding {enc}")
+                    if rx + rw > w or ry + rh > h:
+                        raise RuntimeError(f"VNC rect out of bounds: ({rx},{ry},{rw},{rh}) > ({w},{h})")
                     raw = _recvn(s, rw * rh * 4)
                     # Fast slice conversion from BGRX to RGB
                     mv = memoryview(raw)

@@ -131,14 +131,27 @@ def import_firmware(
         if initramfs_gz is not None:
             if not initramfs_gz.is_file():
                 raise FileNotFoundError(f"Initramfs archive not found: {initramfs_gz}")
-            proc = subprocess.run(
-                f'gzip -dc "{initramfs_gz}" | cpio -idmu --no-absolute-filenames --quiet',
-                shell=True,
-                cwd=stage,
-                check=False,
+            gz_proc = subprocess.Popen(
+                ["gzip", "-dc", str(initramfs_gz)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-            if proc.returncode not in (0, 2):
-                raise RuntimeError(f"Failed to unpack {initramfs_gz} (rc={proc.returncode})")
+            assert gz_proc.stdout is not None
+            cpio_proc = subprocess.Popen(
+                ["cpio", "-idmu", "--no-absolute-filenames", "--quiet"],
+                stdin=gz_proc.stdout,
+                cwd=stage,
+            )
+            gz_proc.stdout.close()
+            cpio_rc = cpio_proc.wait()
+            _, gz_err = gz_proc.communicate()
+            if gz_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to decompress {initramfs_gz} (gzip rc={gz_proc.returncode}): "
+                    f"{gz_err.decode('utf-8', 'replace').strip()}"
+                )
+            if cpio_rc not in (0, 2):
+                raise RuntimeError(f"Failed to unpack {initramfs_gz} (cpio rc={cpio_rc})")
         else:
             assert rootfs_dir is not None
             if not rootfs_dir.is_dir():
@@ -181,12 +194,19 @@ def import_firmware(
         # Pack uncompressed newc cpio (Linux initramfs unpacks raw cpio ~15x faster under TCG)
         tmp_cpio = paths.firmware_dir / "base-hmi-uncompressed.cpio.tmp"
         with tmp_cpio.open("wb") as out_f:
-            subprocess.check_call(
-                "find . | cpio -o -H newc --quiet",
-                shell=True,
+            find_proc = subprocess.Popen(["find", "."], cwd=stage, stdout=subprocess.PIPE)
+            assert find_proc.stdout is not None
+            cpio_proc = subprocess.Popen(
+                ["cpio", "-o", "-H", "newc", "--quiet"],
                 cwd=stage,
+                stdin=find_proc.stdout,
                 stdout=out_f,
             )
+            find_proc.stdout.close()
+            cpio_rc = cpio_proc.wait()
+            find_rc = find_proc.wait()
+            if find_rc != 0 or cpio_rc != 0:
+                raise RuntimeError(f"Failed to pack cpio (find={find_rc}, cpio={cpio_rc})")
         os.replace(tmp_cpio, paths.base_cpio)
 
     manifest = {

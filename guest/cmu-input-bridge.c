@@ -185,13 +185,23 @@ int main(int argc, char **argv) {
     char ev_touch[64] = "", ev_kbd[64] = "";
     if (find_event_node("cmu-sim-touch", ev_touch, sizeof(ev_touch)) == 0) {
         unlink("/dev/input/sim-touch0");
-        symlink(ev_touch, "/dev/input/sim-touch0");
+        if (symlink(ev_touch, "/dev/input/sim-touch0") < 0) {
+            fprintf(stderr, "cmu-input-bridge: symlink sim-touch0 failed: %s\n", strerror(errno));
+        }
         chmod(ev_touch, 0666);
+    } else {
+        fprintf(stderr, "cmu-input-bridge: failed to locate cmu-sim-touch event node\n");
+        return 1;
     }
     if (find_event_node("cmu-sim-kbd", ev_kbd, sizeof(ev_kbd)) == 0) {
         unlink("/dev/input/sim-kbd0");
-        symlink(ev_kbd, "/dev/input/sim-kbd0");
+        if (symlink(ev_kbd, "/dev/input/sim-kbd0") < 0) {
+            fprintf(stderr, "cmu-input-bridge: symlink sim-kbd0 failed: %s\n", strerror(errno));
+        }
         chmod(ev_kbd, 0666);
+    } else {
+        fprintf(stderr, "cmu-input-bridge: failed to locate cmu-sim-kbd event node\n");
+        return 1;
     }
 
     int sfd = open_serial(dev);
@@ -209,6 +219,7 @@ int main(int argc, char **argv) {
 
     char line[256];
     size_t pos = 0;
+    int overflow = 0;
     for (;;) {
         char ch;
         ssize_t r = read(sfd, &ch, 1);
@@ -218,11 +229,20 @@ int main(int argc, char **argv) {
         }
         if (ch == '\r') continue;
         if (ch != '\n') {
-            if (pos + 1 < sizeof(line)) line[pos++] = ch;
+            if (pos + 1 < sizeof(line)) {
+                line[pos++] = ch;
+            } else {
+                overflow = 1;
+            }
             continue;
         }
         line[pos] = '\0';
         pos = 0;
+        if (overflow) {
+            overflow = 0;
+            reply(sfd, "ERR line_too_long\n");
+            continue;
+        }
         if (line[0] == '\0') continue;
 
         int x = 0, y = 0;
@@ -231,16 +251,22 @@ int main(int argc, char **argv) {
         if (strcmp(line, "ping") == 0) {
             reply(sfd, "PONG\n");
         } else if (sscanf(line, "tap %d %d", &x, &y) == 2) {
+            if (x < 0) x = 0; else if (x > 799) x = 799;
+            if (y < 0) y = 0; else if (y > 479) y = 479;
             touch_down(touch_fd, x, y);
             usleep(60000);
             touch_up(touch_fd);
             snprintf(out, sizeof(out), "OK tap %d %d\n", x, y);
             reply(sfd, out);
         } else if (sscanf(line, "down %d %d", &x, &y) == 2) {
+            if (x < 0) x = 0; else if (x > 799) x = 799;
+            if (y < 0) y = 0; else if (y > 479) y = 479;
             touch_down(touch_fd, x, y);
             snprintf(out, sizeof(out), "OK down %d %d\n", x, y);
             reply(sfd, out);
         } else if (sscanf(line, "move %d %d", &x, &y) == 2) {
+            if (x < 0) x = 0; else if (x > 799) x = 799;
+            if (y < 0) y = 0; else if (y > 479) y = 479;
             touch_move(touch_fd, x, y);
             snprintf(out, sizeof(out), "OK move %d %d\n", x, y);
             reply(sfd, out);

@@ -51,6 +51,9 @@ done
 echo "CMU_SIM_BOOT stage=modules_done"
 
 /opt/cmu-lab-gl/bin/cmu-input-bridge /dev/ttymxc2 >/tmp/input-bridge.log 2>&1 &
+if [ -x /opt/cmu-lab-gl/bin/cmu-exec-agent ]; then
+    /opt/cmu-lab-gl/bin/cmu-exec-agent /dev/ttymxc3 >/tmp/exec-agent.log 2>&1 &
+fi
 i=0
 while [ ! -f /tmp/cmu-input-ready ] && [ $i -lt 30 ]; do
     $BB usleep 100000
@@ -67,7 +70,11 @@ export XDG_RUNTIME_DIR=/tmp
 export WAYLAND_IVI_SURFACE_ID=2
 echo "CMU_SIM_BOOT stage=dbus_done"
 
-/usr/bin/wayland-viv-compositor >/tmp/compositor.log 2>&1 &
+if [ -f /opt/cmu-lab-gl/lib/libcmu-viv2d-fast.so ] && [ -f /etc/cmu-sim-wlxs-cpu2d ]; then
+    LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-viv2d-fast.so /usr/bin/wayland-viv-compositor >/tmp/compositor.log 2>&1 &
+else
+    /usr/bin/wayland-viv-compositor >/tmp/compositor.log 2>&1 &
+fi
 i=0
 while [ ! -S /tmp/wayland-0 ] && [ $i -lt 100 ]; do
     $BB usleep 100000
@@ -77,7 +84,9 @@ echo "CMU_SIM_BOOT stage=wayland_ready polls=$i"
 
 /jci/scripts/jci-log.sh start >/dev/null 2>&1 &
 /jci/lvds/lvds_service >/tmp/lvds.log 2>&1 &
+echo $! > /tmp/lvds_service.pid
 /jci/vim/vim_app >/tmp/vim.log 2>&1 &
+echo $! > /tmp/vim_app.pid
 nice -n 19 /jci/jci -b=libjci.so -c=com.jci.cpp.common.logging.Logger --args --config=/config/com/jci/cpp/common/logging/Logger.xml &
 LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-mmui-nowatchdog.so /jci/sm/sm -f /jci/sm/sm.conf -e /tmp/smevents.txt &
 echo "CMU_SIM_BOOT stage=sm_launched"
@@ -114,7 +123,14 @@ exec /jci/opera/opera "$@" --noHWAccel --noWatchdogs >> /dev/console 2>&1
 """
 
 
-def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 10) -> str:
+AUDIO_STUB_TEMPLATE = """#!/bin/sh
+/bin/busybox mkdir -p /tmp/dbus
+: > /tmp/dbus/com.xsembedded.service.AudioManagement
+exec /bin/busybox sleep 999999
+"""
+
+
+def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
     """Transform stock sm.conf into a fast 20-service HMI boot graph with Opera readiness gating."""
     root = ET.fromstring(oem_sm_xml)
     sm_srv = root.find("sm_server")
@@ -181,7 +197,7 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 10) -> str:
             [d.attrib["value"] for d in mmui_el.findall("dependency") if d.attrib.get("type") == "service"],
         )
 
-    keep = {"dbus_hmi", "dbus_service", "lvds_service", "vim_app", "tranlogo", "opera_ready_gate"}
+    keep = {"dbus_hmi", "dbus_service", "lvds_service", "vim_app", "tranlogo", "opera_ready_gate", "audio_manager"}
     stack = ["Opera", "jciMMUI", "system_mazda_my14", "jciNativegui", "jciAppsdk", "jciDbapi", "jciBLMTIME"]
     while stack:
         n = stack.pop()
@@ -198,6 +214,20 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 10) -> str:
             el.set("path", "/opt/cmu-lab-gl/bin/opera-lab-wrapper.sh")
         elif name == "jciMMUI":
             el.set("retry_count", "5")
+        elif name == "audio_manager":
+            for dep in list(el.findall("dependency")):
+                el.remove(dep)
+            # Start immediately after jciMMUI finishes initializing so jciMMUI is
+            # already subscribed when ServiceManager emits SM_SERVER_CMD_RUNNING
+            # and system_mazda_my14 transitions into SYSTEM_NormalState (~75s cold boot!).
+            ET.SubElement(el, "dependency", {"type": "service", "value": "jciMMUI"})
+            el.set("type", "process")
+            el.set("path", "/opt/cmu-lab-gl/bin/cmu-audio-stub.sh")
+            el.set("args", "")
+            el.set("autorun", "yes")
+            continue
+        elif name == "system_mazda_my14":
+            el.set("args", "--lvds_timeout=300 --audio_timeout=300 --tau_timeout=300 --save_timeout=60000 --hub_type=1")
         elif name == "tranlogo":
             el.set("path", "/bin/true")
             el.set("args", "")
@@ -225,7 +255,7 @@ def assemble_run_initrd(
     run_dir: Path,
     *,
     mod_dir: Optional[Path] = None,
-    opera_settle_sec: int = 10,
+    opera_settle_sec: int = 2,
 ) -> Path:
     """Build run_dir/initramfs.cpio by concatenating base cpio + runtime overlay (+ optional mod_dir)."""
     if not paths.base_cpio.is_file():
@@ -238,6 +268,11 @@ def assemble_run_initrd(
     if not (mesa_lib / "dri/swrast_dri.so").is_file():
         raise FileNotFoundError(
             f"Mesa Softpipe libs not found in {mesa_lib}. Run `cmu-sim build-mesa` first."
+        )
+    if not (mesa_lib / "libcmu-mmui-nowatchdog.so").is_file():
+        raise FileNotFoundError(
+            f"Missing guest helper library: {mesa_lib / 'libcmu-mmui-nowatchdog.so'}. "
+            "Run `cmu-sim build-mesa` first."
         )
 
     ov = run_dir / "overlay"
@@ -269,14 +304,35 @@ def assemble_run_initrd(
         dst = ov / "opt/cmu-lab-gl/bin" / helper
         shutil.copy2(src, dst)
         dst.chmod(0o755)
+    exec_agent = mesa_bin / "cmu-exec-agent"
+    if exec_agent.is_file():
+        dst = ov / "opt/cmu-lab-gl/bin/cmu-exec-agent"
+        shutil.copy2(exec_agent, dst)
+        dst.chmod(0o755)
 
     sim_init = ov / "cmu-sim-init"
     sim_init.write_text(SIM_INIT_TEMPLATE)
     sim_init.chmod(0o755)
 
+    # Only enable libcmu-viv2d-fast.so LD_PRELOAD when libwlxs-viv-output.so uses CPU-mapped addresses.
+    wlxs_cpu2d = True
+    if paths.firmware_manifest.is_file():
+        try:
+            import json
+            mf = json.loads(paths.firmware_manifest.read_text())
+            wlxs_cpu2d = bool(mf.get("wlxs_cpu2d_derived", False))
+        except Exception:
+            wlxs_cpu2d = False
+    if wlxs_cpu2d:
+        (ov / "etc/cmu-sim-wlxs-cpu2d").write_text("1\n")
+
     wrapper = ov / "opt/cmu-lab-gl/bin/opera-lab-wrapper.sh"
     wrapper.write_text(OPERA_WRAPPER_TEMPLATE)
     wrapper.chmod(0o755)
+
+    audio_stub = ov / "opt/cmu-lab-gl/bin/cmu-audio-stub.sh"
+    audio_stub.write_text(AUDIO_STUB_TEMPLATE)
+    audio_stub.chmod(0o755)
 
     (ov / "etc/wayland/compositor.conf").write_text(
         patch_compositor_conf(paths.compositor_conf.read_text())
@@ -291,13 +347,22 @@ def assemble_run_initrd(
         subprocess.check_call(["cp", "-a", f"{mod_dir}/.", str(ov)])
 
     overlay_cpio = run_dir / "overlay.cpio"
+    rel_paths = [
+        p.relative_to(ov).as_posix()
+        for p in sorted(ov.rglob("*"))
+    ]
     with overlay_cpio.open("wb") as out_f:
-        subprocess.check_call(
-            "find . -mindepth 1 | sed 's|^\\./||' | cpio -o -H newc --quiet",
-            shell=True,
+        cpio_proc = subprocess.Popen(
+            ["cpio", "-o", "-H", "newc", "--quiet"],
             cwd=ov,
+            stdin=subprocess.PIPE,
             stdout=out_f,
         )
+        assert cpio_proc.stdin is not None
+        cpio_proc.stdin.write(("\n".join(rel_paths) + "\n").encode("utf-8"))
+        cpio_proc.stdin.close()
+        if cpio_proc.wait() != 0:
+            raise RuntimeError(f"cpio failed building overlay.cpio (rc={cpio_proc.returncode})")
 
     initrd_out = run_dir / "initramfs.cpio"
     with initrd_out.open("wb") as out_f:

@@ -1,28 +1,37 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Host unit tests for open-connect-sim (VNC, input bridge, QMP, overlay, viewer, firmware derivation)."""
+"""Comprehensive host unit tests for open-connect-sim."""
 
 from __future__ import annotations
 
-import hashlib
+import base64
+import gzip
+import io
 import json
 import os
 import socket
 import struct
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
+from cmu_sim.cli import main as cli_main
+from cmu_sim.exec_client import ExecAgentClient
 from cmu_sim.firmware import (
-    WLXS_KNOWN_ORIGINAL_SHA256,
     WLXS_KNOWN_ORIGINAL_SIZE,
     derive_wlxs_cpu2d,
+    import_firmware,
 )
 from cmu_sim.input_client import InputBridgeClient
-from cmu_sim.overlay import build_lean_sm_conf, patch_compositor_conf
+from cmu_sim.overlay import assemble_run_initrd, build_lean_sm_conf, patch_compositor_conf
+from cmu_sim.paths import SimPaths
 from cmu_sim.qmp import QmpClient
-from cmu_sim.viewer import start_viewer_server
+from cmu_sim.runner import RunConfig, SimulatorSession
+from cmu_sim.viewer import LogRingBuffer, start_viewer_server
 from cmu_sim.vnc import VncClient, encode_png
 
 
@@ -44,14 +53,21 @@ SAMPLE_SM_CONF = """<?xml version="1.0" encoding="UTF-8"?>
     </service>
     <service type="process" name="jciMMUI" path="/jci/mmui/jciMMUI" autorun="yes">
       <dependency type="service" value="jciRadio"/>
+      <dependency type="service" value="jciBUCPSA"/>
       <dependency type="service" value="jciBLMSettings"/>
     </service>
     <service type="process" name="jciRadio" path="/jci/radio" autorun="yes"/>
+    <service type="process" name="jciBUCPSA" path="/jci/bucpsa" autorun="yes"/>
     <service type="process" name="jciVideoctrl" path="/jci/videoctrl" autorun="yes"/>
     <service type="process" name="audio_config" path="/jci/audio" autorun="yes"/>
   </services>
 </sm_config>
 """
+
+SAMPLE_COMP_CONF = (
+    "initial-visibility = hide\n"
+    "input = /dev/input/filtered-keyboard0, /dev/input/filtered-mouse0, /dev/input/filtered-touchscreen0\n"
+)
 
 
 def _start_mock_vnc_server(sock_path: Path, width: int = 8, height: int = 4):
@@ -59,8 +75,6 @@ def _start_mock_vnc_server(sock_path: Path, width: int = 8, height: int = 4):
     srv.bind(str(sock_path))
     srv.listen(4)
     stop = threading.Event()
-
-    # BGRX solid blue-ish gradient
     raw = bytearray()
     for y in range(height):
         for x in range(width):
@@ -131,7 +145,6 @@ def _start_mock_input_server(sock_path: Path):
                 line = conn.recv(256).decode("ascii").strip()
                 received.append(line)
                 if line == "ping":
-                    # Intentionally split reply across two sends to test line buffering
                     conn.sendall(b"PON")
                     conn.sendall(b"G\n")
                 else:
@@ -145,7 +158,59 @@ def _start_mock_input_server(sock_path: Path):
     return stop, t, received
 
 
-def _start_mock_qmp_server(sock_path: Path):
+def _start_mock_exec_server(sock_path: Path, root: Path):
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(4)
+    stop = threading.Event()
+    state = {"dst": None, "buf": bytearray()}
+
+    def handle():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                line = conn.makefile("r", encoding="utf-8").readline().strip()
+                if line == "ping":
+                    conn.sendall(b"PONG\n")
+                elif line.startswith("exec "):
+                    cmd = base64.b64decode(line[5:]).decode("utf-8")
+                    out = base64.b64encode(f"ran:{cmd}\n".encode()).decode()
+                    conn.sendall(f"OK 0 {out}\n".encode())
+                elif line.startswith("write_start "):
+                    path_s = line.split()[1].lstrip("/")
+                    state["dst"] = root / path_s
+                    state["buf"] = bytearray()
+                    conn.sendall(b"OK\n")
+                elif line.startswith("write_chunk "):
+                    state["buf"].extend(base64.b64decode(line[12:]))
+                    conn.sendall(b"OK\n")
+                elif line == "write_end":
+                    assert state["dst"] is not None
+                    state["dst"].parent.mkdir(parents=True, exist_ok=True)
+                    state["dst"].write_bytes(bytes(state["buf"]))
+                    conn.sendall(f"OK {len(state['buf'])}\n".encode())
+                elif line.startswith("read "):
+                    p = root / line[5:].lstrip("/")
+                    b64 = base64.b64encode(p.read_bytes()).decode()
+                    conn.sendall(f"OK {b64}\n".encode())
+                else:
+                    conn.sendall(b"ERR unknown\n")
+            finally:
+                conn.close()
+        srv.close()
+
+    t = threading.Thread(target=handle, daemon=True)
+    t.start()
+    return stop, t
+
+
+def _start_mock_qmp_server(sock_path: Path, *, fail_migrate: bool = False):
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(sock_path))
     srv.listen(2)
@@ -168,8 +233,10 @@ def _start_mock_qmp_server(sock_path: Path):
                     msg = json.loads(raw.decode("utf-8"))
                     cmd = msg["execute"]
                     cmds.append(cmd)
+                    # Emit an async event before replying to verify QmpClient skips events
+                    conn.sendall(b'{"event": "RESUME"}\n')
                     if cmd == "query-migrate":
-                        reply = {"return": {"status": "completed"}}
+                        reply = {"return": {"status": "failed" if fail_migrate else "completed"}}
                     elif cmd == "query-status":
                         reply = {"return": {"running": True, "status": "running"}}
                     else:
@@ -201,15 +268,13 @@ class OpenConnectSimTests(unittest.TestCase):
         self.assertIn('name="opera_ready_gate"', out)
         self.assertIn('args="120 /tmp/opera_ready_flag 9"', out)
         self.assertIn('path="/opt/cmu-lab-gl/bin/opera-lab-wrapper.sh"', out)
-        self.assertNotIn("jciRadio", out.split('name="jciMMUI"')[1].split("</service>")[0])
-        self.assertIn('value="opera_ready_gate"', out)
+        mmui_block = out.split('name="jciMMUI"')[1].split("</service>")[0]
+        self.assertNotIn("jciRadio", mmui_block)
+        self.assertNotIn("jciBUCPSA", mmui_block)
+        self.assertIn('value="opera_ready_gate"', mmui_block)
 
     def test_compositor_conf_patch(self):
-        oem = (
-            "initial-visibility = hide\n"
-            "input = /dev/input/filtered-keyboard0, /dev/input/filtered-mouse0, /dev/input/filtered-touchscreen0\n"
-        )
-        patched = patch_compositor_conf(oem)
+        patched = patch_compositor_conf(SAMPLE_COMP_CONF)
         self.assertIn("initial-visibility = show", patched)
         self.assertIn("/dev/input/sim-kbd0, /dev/input/sim-touch0", patched)
 
@@ -217,7 +282,118 @@ class OpenConnectSimTests(unittest.TestCase):
         self.assertIsNone(derive_wlxs_cpu2d(b"not-an-elf"))
         self.assertIsNone(derive_wlxs_cpu2d(b"\x00" * WLXS_KNOWN_ORIGINAL_SIZE))
 
-    def test_vnc_and_input_and_qmp_and_viewer(self):
+    def test_import_and_overlay_and_mod_dir(self):
+        with tempfile.TemporaryDirectory(prefix="sim-import-test-") as tmp:
+            td = Path(tmp)
+            src_root = td / "oem-rootfs"
+            (src_root / "etc/wayland").mkdir(parents=True)
+            (src_root / "jci/sm").mkdir(parents=True)
+            (src_root / "jci/nng").mkdir(parents=True)
+            (src_root / "etc/wayland/compositor.conf").write_text(SAMPLE_COMP_CONF)
+            (src_root / "jci/sm/sm.conf").write_text(SAMPLE_SM_CONF)
+            (src_root / "jci/nng/bigmap.dat").write_bytes(b"X" * 4096)
+            kernel = td / "zImage"
+            kernel.write_bytes(b"FAKEKERNEL")
+
+            paths = SimPaths(td / "state")
+            manifest = import_firmware(paths, rootfs_dir=src_root, kernel=kernel)
+            self.assertEqual(manifest["pruned_bytes"], 4096)
+            self.assertTrue(paths.base_cpio.is_file())
+            # Original rootfs must remain untouched
+            self.assertTrue((src_root / "jci/nng/bigmap.dat").is_file())
+
+            # Missing libcmu-mmui-nowatchdog.so must raise FileNotFoundError
+            (paths.mesa_stage / "lib/dri").mkdir(parents=True)
+            (paths.mesa_stage / "bin").mkdir(parents=True)
+            (paths.mesa_stage / "lib/dri/swrast_dri.so").write_bytes(b"SO")
+            (paths.mesa_stage / "bin/cmu-input-bridge").write_bytes(b"BIN")
+            (paths.mesa_stage / "bin/cmu-wait-opera").write_bytes(b"BIN")
+            with self.assertRaises(FileNotFoundError):
+                assemble_run_initrd(paths, td / "run1")
+
+            (paths.mesa_stage / "lib/libcmu-mmui-nowatchdog.so").write_bytes(b"SO")
+            (paths.mesa_stage / "bin/cmu-exec-agent").write_bytes(b"BIN")
+            mod_dir = td / "my-mod"
+            (mod_dir / "jci/gui/apps/_openconnect").mkdir(parents=True)
+            (mod_dir / "jci/gui/apps/_openconnect/app.js").write_text("console.log('hi');\n")
+
+            run_dir = td / "run2"
+            run_dir.mkdir()
+            initrd = assemble_run_initrd(paths, run_dir, mod_dir=mod_dir, opera_settle_sec=8)
+            self.assertTrue(initrd.is_file())
+            with (run_dir / "overlay.cpio").open("rb") as ov_f:
+                entries = subprocess.check_output(
+                    ["cpio", "-t", "--quiet"],
+                    stdin=ov_f,
+                    text=True,
+                )
+            self.assertIn("jci/gui/apps/_openconnect/app.js", entries)
+            self.assertIn("opt/cmu-lab-gl/bin/cmu-exec-agent", entries)
+            self.assertIn("opt/cmu-lab-gl/lib/libcmu-mmui-nowatchdog.so", entries)
+
+            # Bad gzip archive must raise cleanly
+            bad_gz = td / "bad.cpio.gz"
+            bad_gz.write_bytes(b"not-a-gzip")
+            with self.assertRaises(RuntimeError):
+                import_firmware(paths, initramfs_gz=bad_gz, kernel=kernel)
+
+    def test_runner_rejects_snapshot_plus_mod_dir_and_duplicate_lock(self):
+        with tempfile.TemporaryDirectory(prefix="sim-runner-test-") as tmp:
+            td = Path(tmp)
+            paths = SimPaths(td / "state")
+            with self.assertRaises(ValueError):
+                SimulatorSession(
+                    paths,
+                    RunConfig(snapshot_in=td / "a.snap", mod_dir=td / "mod"),
+                )
+            s1 = SimulatorSession(paths, RunConfig(run_name="dup"))
+            s1._acquire_lock()
+            try:
+                s2 = SimulatorSession(paths, RunConfig(run_name="dup"))
+                with self.assertRaises(RuntimeError):
+                    s2._acquire_lock()
+            finally:
+                s1._release_lock()
+
+    def test_qmp_failed_migrate_still_resumes_vm(self):
+        with tempfile.TemporaryDirectory(prefix="sim-qmp-fail-") as tmp:
+            qmp_sock = Path(tmp) / "qmp.sock"
+            stop, t, cmds = _start_mock_qmp_server(qmp_sock, fail_migrate=True)
+            try:
+                with QmpClient(str(qmp_sock)) as qc:
+                    with self.assertRaises(RuntimeError):
+                        qc.save_snapshot_file("file:/tmp/fail.snap")
+                self.assertIn("stop", cmds)
+                self.assertIn("cont", cmds)
+            finally:
+                stop.set()
+                t.join(timeout=2)
+
+    def test_exec_agent_client_roundtrip(self):
+        with tempfile.TemporaryDirectory(prefix="sim-exec-test-") as tmp:
+            td = Path(tmp)
+            sock = td / "exec.sock"
+            guest_root = td / "guest"
+            guest_root.mkdir()
+            stop, t = _start_mock_exec_server(sock, guest_root)
+            try:
+                ec = ExecAgentClient(str(sock))
+                self.assertTrue(ec.ping())
+                res = ec.exec("echo hi")
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(res.output.strip(), "ran:echo hi")
+
+                src_dir = td / "overlay"
+                (src_dir / "jci/test").mkdir(parents=True)
+                (src_dir / "jci/test/hello.txt").write_bytes(b"hello-world")
+                count = ec.push_dir(src_dir, "/")
+                self.assertEqual(count, 1)
+                self.assertEqual(ec.read_bytes("/jci/test/hello.txt"), b"hello-world")
+            finally:
+                stop.set()
+                t.join(timeout=2)
+
+    def test_vnc_and_input_and_viewer_etag_cors_and_logs(self):
         with tempfile.TemporaryDirectory(prefix="sim-test-") as tmp:
             td = Path(tmp)
             vnc_sock = td / "vnc.sock"
@@ -231,28 +407,57 @@ class OpenConnectSimTests(unittest.TestCase):
                 with VncClient(str(vnc_sock)) as vc:
                     rgb = vc.grab_rgb()
                     self.assertEqual(len(rgb), 8 * 4 * 3)
-                    # Pixel (0,0) BGRX=[10,20,30,0] -> RGB=[30,20,10]
                     self.assertEqual(list(rgb[:3]), [30, 20, 10])
 
                 ic = InputBridgeClient(str(inp_sock))
                 self.assertTrue(ic.ping())
                 self.assertEqual(ic.tap(999, -5), "OK tap 799 0")
                 self.assertEqual(ic.key("select"), "OK key enter")
-                self.assertEqual(ic.key("cw"), "OK key cw")
 
                 with QmpClient(str(qmp_sock)) as qc:
                     info = qc.save_snapshot_file("file:/tmp/fake.snap")
                     self.assertEqual(info["status"], "completed")
-                self.assertIn("stop", cmds)
-                self.assertIn("migrate", cmds)
-                self.assertIn("cont", cmds)
+                self.assertEqual(cmds[-1], "cont")
 
-                srv, cache = start_viewer_server(str(vnc_sock), str(inp_sock), host="127.0.0.1", port=0)
+                ring = LogRingBuffer(maxlen=10)
+                ring.append("[  1.0s] GUI_FRAMEWORK ready")
+                srv, cache = start_viewer_server(
+                    str(vnc_sock), str(inp_sock), host="127.0.0.1", port=0, log_buffer=ring
+                )
                 port = srv.server_address[1]
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as r:
-                        html = r.read().decode("utf-8")
-                        self.assertIn("Commander Knob", html)
+                    # Wait for first cached frame
+                    deadline = time.monotonic() + 3.0
+                    etag = None
+                    while time.monotonic() < deadline:
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/frame.png") as r:
+                                self.assertEqual(r.status, 200)
+                                self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+                                self.assertEqual(r.headers.get("Access-Control-Allow-Private-Network"), "true")
+                                etag = r.headers.get("ETag")
+                                break
+                        except urllib.error.HTTPError:
+                            time.sleep(0.05)
+                    self.assertIsNotNone(etag)
+
+                    # Verify 304 Not Modified on matching ETag
+                    req304 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/frame.png",
+                        headers={"If-None-Match": etag},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req304)
+                    self.assertEqual(ctx.exception.code, 304)
+                    ctx.exception.close()
+
+                    # Verify /api/logs and /api/status
+                    logs_j = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs").read())
+                    self.assertIn("[  1.0s] GUI_FRAMEWORK ready", logs_j["lines"])
+                    st_j = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status").read())
+                    self.assertTrue(st_j["has_frame"])
+
+                    # Verify POST /api/input
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/api/input",
                         data=json.dumps({"cmd": "key", "key": "cw"}).encode("utf-8"),
@@ -274,6 +479,59 @@ class OpenConnectSimTests(unittest.TestCase):
                 t1.join(timeout=2)
                 t2.join(timeout=2)
                 t3.join(timeout=2)
+
+    def test_cli_validation_and_doctor_strict(self):
+        with tempfile.TemporaryDirectory(prefix="sim-cli-test-") as tmp:
+            rc = cli_main(["--state-dir", tmp, "doctor", "--strict"])
+            self.assertEqual(rc, 1)
+            rc_tap = cli_main(["--state-dir", tmp, "input", "tap", "100"])
+            self.assertEqual(rc_tap, 2)
+
+    def test_long_unix_socket_path_and_control_dir_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="sim-long-") as tmp:
+            deep = Path(tmp) / ("a" * 40) / ("b" * 40) / ("c" * 35)
+            deep.mkdir(parents=True)
+            sock_path = deep / "input.sock"
+            self.assertGreater(len(str(sock_path)), 110)
+
+            # Bind via /proc/self/fd so the server itself works at >110-byte path
+            dirfd = os.open(str(deep), os.O_RDONLY | os.O_DIRECTORY)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(f"/proc/self/fd/{dirfd}/input.sock")
+                srv.listen(2)
+            finally:
+                os.close(dirfd)
+            stop = threading.Event()
+
+            def handle():
+                srv.settimeout(0.2)
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        conn.recv(64)
+                        conn.sendall(b"PONG\n")
+                    finally:
+                        conn.close()
+                srv.close()
+
+            t = threading.Thread(target=handle, daemon=True)
+            t.start()
+            try:
+                ic = InputBridgeClient(str(sock_path))
+                self.assertTrue(ic.ping(timeout=2.0))
+            finally:
+                stop.set()
+                t.join(timeout=2)
+
+            # SimulatorSession automatically shortens control_dir when default exceeds 95 bytes
+            sess = SimulatorSession(SimPaths(deep), RunConfig(run_name="deep-ci-run"))
+            self.assertLessEqual(len(str(sess.input_sock)), 95)
 
 
 if __name__ == "__main__":

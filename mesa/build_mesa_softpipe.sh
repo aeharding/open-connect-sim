@@ -231,7 +231,7 @@ PYEOF
 cd "$STAGE$PREFIX/lib"
 [ -f libwayland-egl.so.1 ] && ln -sf libwayland-egl.so.1 libwayland-egl.so.0
 
-echo "=== 6. Build guest helpers (cmu-input-bridge, cmu-wait-opera) ==="
+echo "=== 6. Build guest helpers (cmu-input-bridge, cmu-wait-opera, cmu-exec-agent, libcmu-mmui-nowatchdog) ==="
 if [ -f /guest_src/cmu-input-bridge.c ]; then
     arm-cmu-gcc -O2 -Wall -Wextra /guest_src/cmu-input-bridge.c -o "$STAGE$PREFIX/bin/cmu-input-bridge"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/bin/cmu-input-bridge"
@@ -240,14 +240,23 @@ if [ -f /guest_src/cmu-wait-opera.c ]; then
     arm-cmu-gcc -O2 -Wall -Wextra /guest_src/cmu-wait-opera.c -o "$STAGE$PREFIX/bin/cmu-wait-opera"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/bin/cmu-wait-opera"
 fi
+if [ -f /guest_src/cmu-exec-agent.c ]; then
+    arm-cmu-gcc -O2 -Wall -Wextra /guest_src/cmu-exec-agent.c -o "$STAGE$PREFIX/bin/cmu-exec-agent"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/bin/cmu-exec-agent"
+fi
 if [ -f /guest_src/cmu-mmui-nowatchdog.c ]; then
     arm-cmu-gcc -O2 -fno-builtin-exit -Wall -Wextra -shared -fPIC /guest_src/cmu-mmui-nowatchdog.c -ldl -o "$STAGE$PREFIX/lib/libcmu-mmui-nowatchdog.so"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/lib/libcmu-mmui-nowatchdog.so"
 fi
+if [ -f /guest_src/cmu-viv2d-fast.c ]; then
+    arm-cmu-gcc -O2 -Wall -Wextra -pthread -shared -fPIC /guest_src/cmu-viv2d-fast.c -ldl -o "$STAGE$PREFIX/lib/libcmu-viv2d-fast.so"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/lib/libcmu-viv2d-fast.so"
+fi
 
 echo "=== 7. Audit ABI (<= GLIBC_2.11, <= GLIBCXX_3.4.14) ==="
 BAD_VER=0
-for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so dri/swrast_dri.so; do
+for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so libcmu-viv2d-fast.so dri/swrast_dri.so ../bin/cmu-input-bridge ../bin/cmu-wait-opera ../bin/cmu-exec-agent; do
+    [ -f "$f" ] || continue
     VERS=$(arm-linux-gnueabi-readelf -V "$f" | grep -E 'Name: GLIBC|Name: GLIBCXX|Name: CXXABI|Name: GCC' | sort -u || true)
     if echo "$VERS" | grep -qE 'Name: GLIBC_2\.(1[2-9]|[2-9][0-9])|Name: GLIBCXX_3\.4\.(1[5-9]|[2-9][0-9])'; then
         echo "ERROR: $f references ABI newer than CMU!" >&2

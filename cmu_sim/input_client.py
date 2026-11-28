@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
-import socket
+import threading
 from typing import Iterable
+
+from .unix_sock import connect_unix
 
 
 COMMANDER_KEYS = {
@@ -24,32 +26,38 @@ COMMANDER_KEYS = {
 
 
 class InputBridgeClient:
-    """Line-oriented client talking to QEMU's `-serial unix:...` input socket."""
+    """Thread-safe line-oriented client talking to QEMU's `-serial unix:...` input socket."""
 
     def __init__(self, sock_path: str, timeout: float = 3.0) -> None:
         self.sock_path = sock_path
         self.timeout = timeout
+        self._lock = threading.Lock()
 
-    def send_raw(self, command: str) -> str:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
+    def send_raw(self, command: str, timeout: float | None = None) -> str:
+        clean = command.strip()
+        if not clean or "\n" in clean or "\r" in clean:
+            raise ValueError(f"Invalid single-line input command: {command!r}")
+        with self._lock:
+            s = connect_unix(self.sock_path, timeout if timeout is not None else self.timeout)
+            try:
+                s.sendall((clean + "\n").encode("ascii"))
+                buf = bytearray()
+                while len(buf) < 512:
+                    chunk = s.recv(512 - len(buf))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\n" in buf:
+                        break
+                return buf.decode("ascii", "replace").strip()
+            finally:
+                s.close()
+
+    def ping(self, timeout: float | None = None) -> bool:
         try:
-            s.connect(self.sock_path)
-            s.sendall((command.strip() + "\n").encode("ascii"))
-            buf = bytearray()
-            while len(buf) < 512:
-                chunk = s.recv(512 - len(buf))
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if b"\n" in buf:
-                    break
-            return buf.decode("ascii", "replace").strip()
-        finally:
-            s.close()
-
-    def ping(self) -> bool:
-        return self.send_raw("ping") == "PONG"
+            return self.send_raw("ping", timeout=timeout) == "PONG"
+        except OSError:
+            return False
 
     def tap(self, x: int, y: int) -> str:
         x = max(0, min(799, int(x)))

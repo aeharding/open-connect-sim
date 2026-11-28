@@ -3,23 +3,27 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
+import json
 import os
 import select
 import shutil
 import signal
 import subprocess
-import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .exec_client import ExecAgentClient
 from .input_client import InputBridgeClient
 from .overlay import assemble_run_initrd
 from .paths import SimPaths
 from .qmp import QmpClient
-from .viewer import start_viewer_server
-from .vnc import capture_screenshot
+from .viewer import LogRingBuffer, start_viewer_server
+from .vnc import VncClient, capture_screenshot
 
 
 KERNEL_CMDLINE = (
@@ -40,7 +44,7 @@ class RunConfig:
     auto_agree: bool = True
     cpus: int = 2
     ram_mb: int = 2048
-    opera_settle_sec: int = 10
+    opera_settle_sec: int = 2
     docker_image: Optional[str] = None
     timeout_sec: Optional[float] = None
     screenshot_out: Optional[Path] = None
@@ -51,40 +55,95 @@ class SimulatorSession:
     """Manages a live QEMU CMU simulator instance and its control sockets."""
 
     def __init__(self, paths: SimPaths, cfg: RunConfig) -> None:
+        if cfg.snapshot_in is not None and cfg.mod_dir is not None:
+            raise ValueError(
+                "--mod-dir cannot be combined with --snapshot (snapshot restores guest RAM directly). "
+                "Either cold-boot with --mod-dir, or restore a snapshot and hot-push via `cmu-sim push`."
+            )
         self.paths = paths
         self.cfg = cfg
         self.run_dir = paths.runs_dir / cfg.run_name
-        self.control_dir = self.run_dir / "control"
+        default_ctrl = self.run_dir / "control"
+        if len(os.fsencode(str(default_ctrl / "input.sock"))) > 95:
+            tag = hashlib.sha256(str(self.run_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+            self.control_dir = Path(tempfile.gettempdir()) / f"cmu-sim-{os.getuid()}" / tag
+        else:
+            self.control_dir = default_ctrl
         self.vnc_sock = self.control_dir / "vnc.sock"
         self.input_sock = self.control_dir / "input.sock"
+        self.exec_sock = self.control_dir / "exec.sock"
         self.qmp_sock = self.control_dir / "qmp.sock"
         self.cidfile = self.run_dir / "container.cid"
+        self.lock_path = self.run_dir / "session.lock"
+        self.meta_path = self.run_dir / "session.json"
         self.uart_log = self.run_dir / "uart.log"
         self.proc: Optional[subprocess.Popen] = None
+        self._lock_fh = None
+
+    def _acquire_lock(self) -> None:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        fh = self.lock_path.open("a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            raise RuntimeError(
+                f"Session {self.cfg.run_name!r} is already running ({self.lock_path}). "
+                "Stop it or pass a different --name."
+            )
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        self._lock_fh = fh
+
+    def _release_lock(self) -> None:
+        if self._lock_fh is not None:
+            try:
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
+        try:
+            self.meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _prepare_dirs(self) -> Path:
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.control_dir.mkdir(parents=True, exist_ok=True)
-        for p in (self.vnc_sock, self.input_sock, self.qmp_sock, self.cidfile):
-            if p.exists():
-                p.unlink()
-        if self.cfg.snapshot_in is not None:
-            # Snapshot restore still needs matching kernel/initrd args
-            initrd = self.run_dir / "initramfs.cpio"
-            if not initrd.is_file():
-                initrd = assemble_run_initrd(
-                    self.paths,
-                    self.run_dir,
-                    mod_dir=self.cfg.mod_dir,
-                    opera_settle_sec=self.cfg.opera_settle_sec,
-                )
-            return initrd
-        return assemble_run_initrd(
-            self.paths,
-            self.run_dir,
-            mod_dir=self.cfg.mod_dir,
-            opera_settle_sec=self.cfg.opera_settle_sec,
-        )
+        self._acquire_lock()
+        try:
+            if self.control_dir != (self.run_dir / "control"):
+                parent = self.control_dir.parent
+                parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(parent, 0o700)
+            self.control_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.control_dir, 0o700)
+            for p in (self.vnc_sock, self.input_sock, self.exec_sock, self.qmp_sock, self.cidfile):
+                if p.exists():
+                    p.unlink()
+            if self.cfg.snapshot_in is not None:
+                # Snapshot restore overwrites guest RAM directly; avoid copying a 314 MiB initrd.
+                if self.paths.base_cpio.is_file():
+                    return self.paths.base_cpio
+                initrd = self.run_dir / "initramfs.cpio"
+                if not initrd.is_file():
+                    initrd = assemble_run_initrd(
+                        self.paths,
+                        self.run_dir,
+                        mod_dir=None,
+                        opera_settle_sec=self.cfg.opera_settle_sec,
+                    )
+                return initrd
+            return assemble_run_initrd(
+                self.paths,
+                self.run_dir,
+                mod_dir=self.cfg.mod_dir,
+                opera_settle_sec=self.cfg.opera_settle_sec,
+            )
+        except Exception:
+            self._release_lock()
+            raise
 
     def _build_qemu_args(
         self,
@@ -107,6 +166,7 @@ class SimulatorSession:
             "-serial", "null",
             "-serial", "stdio",
             "-serial", f"unix:{control_prefix}/input.sock,server=on,wait=off",
+            "-serial", f"unix:{control_prefix}/exec.sock,server=on,wait=off",
             "-nic", "none",
             "-kernel", kernel_path,
             "-initrd", initrd_path,
@@ -135,11 +195,13 @@ class SimulatorSession:
             raise FileNotFoundError(f"Snapshot file not found: {snap_in}")
 
         if self.cfg.docker_image:
+            mem_limit = f"{max(self.cfg.ram_mb + 2048, 4096)}m"
+            cpu_limit = str(max(self.cfg.cpus + 2, 4))
             cmd = [
                 "docker", "run", "--rm", "--pull=never", "--init",
                 "--network", "none", "--read-only",
                 "--user", f"{os.getuid()}:{os.getgid()}",
-                "--memory=4g", "--cpus=6",
+                f"--memory={mem_limit}", f"--cpus={cpu_limit}",
                 "--cidfile", str(self.cidfile),
                 "--mount", f"type=bind,src={qemu_bin},dst=/native/qemu-system-arm,readonly",
                 "--mount", f"type=bind,src={data_dir},dst=/native/data,readonly",
@@ -174,12 +236,30 @@ class SimulatorSession:
 
     def start(self) -> None:
         initrd = self._prepare_dirs()
-        cmd = self._build_cmd(initrd)
-        self.proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+        try:
+            cmd = self._build_cmd(initrd)
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.meta_path.write_text(
+                json.dumps(
+                    {
+                        "name": self.cfg.run_name,
+                        "pid": self.proc.pid,
+                        "docker_image": self.cfg.docker_image,
+                        "control_dir": str(self.control_dir),
+                        "ram_mb": self.cfg.ram_mb,
+                        "cpus": self.cfg.cpus,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        except Exception:
+            self._release_lock()
+            raise
 
     def stop(self) -> None:
         if self.cfg.docker_image and self.cidfile.is_file():
@@ -203,11 +283,14 @@ class SimulatorSession:
                 self.proc.kill()
                 self.proc.wait()
         self.proc = None
+        self._release_lock()
 
     def wait_running_from_snapshot(self, timeout: float = 30.0) -> float:
         t0 = time.monotonic()
         deadline = t0 + timeout
         while time.monotonic() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                raise RuntimeError(f"QEMU exited prematurely (rc={self.proc.returncode})")
             if self.qmp_sock.exists():
                 try:
                     with QmpClient(str(self.qmp_sock), timeout=5.0) as qmp:
@@ -218,7 +301,7 @@ class SimulatorSession:
                                     qmp.execute("cont")
                                 return time.monotonic() - t0
                             time.sleep(0.05)
-                except Exception:
+                except (FileNotFoundError, ConnectionRefusedError, EOFError, TimeoutError, BlockingIOError):
                     pass
             time.sleep(0.05)
         raise TimeoutError("Timed out waiting for VM snapshot restore")
@@ -226,7 +309,6 @@ class SimulatorSession:
     def save_snapshot(self, out_path: Path) -> Path:
         out_path = out_path.resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        # In Docker mode, write inside /control and move to destination on host
         if self.cfg.docker_image:
             staging = self.control_dir / ".snapshot.tmp"
             if staging.exists():
@@ -239,28 +321,17 @@ class SimulatorSession:
                 qmp.save_snapshot_file(f"file:{out_path}", wait_timeout=120.0)
         return out_path
 
+    def input_client(self) -> InputBridgeClient:
+        return InputBridgeClient(str(self.input_sock))
+
+    def exec_client(self) -> ExecAgentClient:
+        return ExecAgentClient(str(self.exec_sock))
+
     def run_interactive(self) -> int:
-        self.start()
-        assert self.proc is not None and self.proc.stdout is not None
-        inp = InputBridgeClient(str(self.input_sock))
+        inp = self.input_client()
+        log_ring = LogRingBuffer(maxlen=400)
         viewer_server = None
         viewer_cache = None
-
-        if self.cfg.web_port:
-            viewer_server, viewer_cache = start_viewer_server(
-                str(self.vnc_sock),
-                str(self.input_sock),
-                host=self.cfg.web_host,
-                port=self.cfg.web_port,
-            )
-            print(
-                f"[cmu-sim] HTML5 viewer: http://{self.cfg.web_host}:{self.cfg.web_port}/",
-                flush=True,
-            )
-            print(
-                f"[cmu-sim] Control sockets: {self.control_dir}",
-                flush=True,
-            )
 
         stop_requested = False
 
@@ -272,14 +343,35 @@ class SimulatorSession:
         old_term = signal.signal(signal.SIGTERM, _sig)
 
         t0 = time.monotonic()
-        disclaimer_ready = False
+        disclaimer_ready_at: Optional[float] = None
         agree_sent = False
         homescreen_recv_at: Optional[float] = None
         homescreen_done_at: Optional[float] = None
+        last_vnc_etag: Optional[str] = None
         last_frame_change_at: Optional[float] = None
+        last_vnc_poll = 0.0
         snapshot_saved = False
 
         try:
+            self.start()
+            assert self.proc is not None and self.proc.stdout is not None
+            if self.cfg.web_port:
+                viewer_server, viewer_cache = start_viewer_server(
+                    str(self.vnc_sock),
+                    str(self.input_sock),
+                    host=self.cfg.web_host,
+                    port=self.cfg.web_port,
+                    log_buffer=log_ring,
+                )
+                print(
+                    f"[cmu-sim] HTML5 viewer: http://{self.cfg.web_host}:{self.cfg.web_port}/",
+                    flush=True,
+                )
+                print(
+                    f"[cmu-sim] Control sockets: {self.control_dir}",
+                    flush=True,
+                )
+
             if self.cfg.snapshot_in is not None:
                 dt = self.wait_running_from_snapshot()
                 print(f"[cmu-sim] Resumed from snapshot in {dt:.2f}s", flush=True)
@@ -298,15 +390,67 @@ class SimulatorSession:
                     if self.cfg.timeout_sec is not None and el >= self.cfg.timeout_sec:
                         break
 
+                    # Poll VNC hash periodically during boot/transition so auto-agree and
+                    # snapshot quiescence never depend on capped QEMU UART witness logs.
+                    need_vnc_watch = (
+                        (self.cfg.auto_agree and disclaimer_ready_at is not None and not agree_sent)
+                        or (self.cfg.snapshot_out is not None and not snapshot_saved and homescreen_done_at is not None)
+                    )
+                    if need_vnc_watch and (now - last_vnc_poll) >= 2.0 and self.vnc_sock.exists():
+                        last_vnc_poll = now
+                        try:
+                            if viewer_cache is not None:
+                                _, etag, _ = viewer_cache.latest()
+                                if etag and etag != last_vnc_etag:
+                                    last_vnc_etag = etag
+                                    last_frame_change_at = now
+                            else:
+                                with VncClient(str(self.vnc_sock), timeout=2.0) as vnc:
+                                    rgb = vnc.grab_rgb(incremental=False)
+                                dg = hashlib.sha256(rgb).hexdigest()[:16]
+                                if dg != last_vnc_etag:
+                                    last_vnc_etag = dg
+                                    last_frame_change_at = now
+                        except Exception:
+                            pass
+
+                    # Auto-accept Disclaimer once rendered (bounded fallback even if quiet)
+                    if (
+                        self.cfg.auto_agree
+                        and disclaimer_ready_at is not None
+                        and not agree_sent
+                        and homescreen_recv_at is None
+                        and (
+                            (last_frame_change_at is not None and last_frame_change_at >= disclaimer_ready_at)
+                            or (now - disclaimer_ready_at) >= 6.0
+                        )
+                    ):
+                        agree_sent = True
+                        try:
+                            resp = inp.tap(400, 415)
+                            print(f"[{time.monotonic()-t0:6.1f}s] Auto-accepted Disclaimer ({resp})", flush=True)
+                        except Exception as exc:
+                            agree_sent = False
+                            disclaimer_ready_at = now  # retry after short backoff
+                            print(f"[{time.monotonic()-t0:6.1f}s] Auto-agree retry pending: {exc}", flush=True)
+
+                    # Unconditional timeout fallback (runs even when UART is quiet)
+                    if (
+                        homescreen_recv_at is not None
+                        and homescreen_done_at is None
+                        and (now - homescreen_recv_at) > 55.0
+                    ):
+                        homescreen_done_at = now
+
                     if (
                         self.cfg.snapshot_out is not None
                         and not snapshot_saved
                         and homescreen_done_at is not None
-                        and (now - homescreen_done_at) >= 15.0
+                        and (now - homescreen_done_at) >= 6.0
                         and (
                             last_frame_change_at is None
-                            or (now - last_frame_change_at) >= 14.0
-                            or (now - homescreen_done_at) >= 110.0
+                            or (now - last_frame_change_at) >= 6.0
+                            or (now - homescreen_done_at) >= 90.0
                         )
                     ):
                         ts = time.monotonic()
@@ -333,6 +477,8 @@ class SimulatorSession:
                     log_f.write(line)
                     log_f.flush()
                     s = line.decode("utf-8", "replace").strip()
+                    if s:
+                        log_ring.append(f"[{el:6.1f}s] {s}")
 
                     if self.cfg.verbose or any(
                         k in s
@@ -349,20 +495,8 @@ class SimulatorSession:
                     if "CMU_FFB_CONSOLE frame-changed" in s:
                         last_frame_change_at = time.monotonic()
 
-                    if "template transition complete for Dialog3Tmplt1" in s:
-                        disclaimer_ready = True
-
-                    if (
-                        self.cfg.auto_agree
-                        and disclaimer_ready
-                        and not agree_sent
-                        and homescreen_recv_at is None
-                        and "CMU_FFB_CONSOLE frame-changed" in s
-                    ):
-                        agree_sent = True
-                        time.sleep(1.0)
-                        resp = inp.tap(400, 415)
-                        print(f"[{time.monotonic()-t0:6.1f}s] Auto-accepted Disclaimer ({resp})", flush=True)
+                    if "template transition complete for Dialog3Tmplt1" in s and disclaimer_ready_at is None:
+                        disclaimer_ready_at = time.monotonic()
 
                     if "Recv ctxtChg:HomeScreen" in s and homescreen_recv_at is None:
                         homescreen_recv_at = time.monotonic()
@@ -375,12 +509,6 @@ class SimulatorSession:
                         )
                     ):
                         homescreen_done_at = time.monotonic()
-                    if (
-                        homescreen_recv_at is not None
-                        and homescreen_done_at is None
-                        and (time.monotonic() - homescreen_recv_at) > 55.0
-                    ):
-                        homescreen_done_at = time.monotonic()
         finally:
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
@@ -388,5 +516,6 @@ class SimulatorSession:
                 viewer_cache.stop()
             if viewer_server is not None:
                 viewer_server.shutdown()
+                viewer_server.server_close()
             self.stop()
         return 0

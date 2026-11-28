@@ -6,7 +6,11 @@ set -euo pipefail
 JOBS="${JOBS:-$(nproc)}"
 mkdir -p /work/source/qemu /work/build /out/data
 
-if [ ! -f /work/source/qemu/configure ]; then
+PATCH_HASH=$(sha256sum /plan/patches/cmu-qemu.patch | awk '{print $1}')
+STAMP=/work/source/.cmu-patch.sha256
+if [ ! -f /work/source/qemu/configure ] || [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$PATCH_HASH" ]; then
+    rm -rf /work/source/qemu /work/build
+    mkdir -p /work/source/qemu /work/build
     tar -xf /work/downloads/qemu.tar.gz -C /work/source/qemu --strip-components=1
     mkdir -p /work/source/qemu/subprojects/dtc /work/source/qemu/subprojects/keycodemapdb
     tar -xf /work/downloads/dtc.tar.gz -C /work/source/qemu/subprojects/dtc --strip-components=1
@@ -17,6 +21,7 @@ if [ ! -f /work/source/qemu/configure ]; then
         cp -a "/work/source/qemu/subprojects/packagefiles/$dep/." "/work/source/qemu/subprojects/$dep/"
     done
     patch -d /work/source/qemu -p1 < /plan/patches/cmu-qemu.patch
+    echo "$PATCH_HASH" > "$STAMP"
 fi
 
 cp -a /plan/overlay/. /work/source/qemu/

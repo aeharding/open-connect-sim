@@ -20,6 +20,8 @@ int main(int argc, char **argv) {
     int timeout_sec = (argc > 1) ? atoi(argv[1]) : 120;
     const char *flag_path = (argc > 2) ? argv[2] : "/tmp/opera_ready_flag";
     int post_delay_sec = (argc > 3) ? atoi(argv[3]) : 0;
+    if (timeout_sec < 1) timeout_sec = 1;
+    if (post_delay_sec < 0) post_delay_sec = 0;
 
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s >= 0) {

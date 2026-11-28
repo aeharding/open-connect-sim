@@ -1,11 +1,12 @@
 --- a/src/gallium/drivers/softpipe/sp_prim_vbuf.c
 +++ b/src/gallium/drivers/softpipe/sp_prim_vbuf.c
-@@ -40,6 +40,12 @@
+@@ -40,6 +40,13 @@
  #include "sp_setup.h"
  #include "sp_state.h"
  #include "sp_prim_vbuf.h"
 +#include "sp_tile_cache.h"
 +#include "sp_texture.h"
++#include "tgsi/tgsi_dump.h"
 +#include "util/u_format.h"
 +#include <math.h>
 +#include <string.h>
@@ -13,15 +14,13 @@
  #include "draw/draw_context.h"
  #include "draw/draw_vbuf.h"
  #include "util/u_memory.h"
-@@ -150,6 +156,365 @@
-                                int stride )
- {
+@@ -152,6 +159,627 @@
     return (cptrf4)((char *)vertex_buffer + index * stride);
-+}
-+
+ }
+ 
 +static inline uint32_t cmu_clamp_u8(float f)
 +{
-+   if (f <= 0.0f) return 0u;
++   if (!(f > 0.0f)) return 0u;
 +   if (f >= 1.0f) return 255u;
 +   return (uint32_t)(f * 255.0f + 0.5f);
 +}
@@ -37,61 +36,269 @@
 +   }
 +}
 +
++/* Fast integer flush for cbuf_cache[0]:
++ * Avoids softpipe's unconditional 64 KiB float scratch-tile clear + per-pixel
++ * float->ubyte conversion when flushing pure clears or already-clean caches. */
++static void
++cmu_flush_cbuf_fast(struct softpipe_tile_cache *tc,
++                    boolean dst_bgra, boolean dst_opaque)
++{
++   if (!tc || !tc->num_maps) return;
++
++   /* Flush any actually-populated float tiles via softpipe */
++   for (unsigned pos = 0; pos < NUM_ENTRIES; pos++) {
++      if (tc->entries[pos] && !tc->tile_addrs[pos].bits.invalid) {
++         sp_flush_tile_cache(tc);
++         return;
++      }
++   }
++
++   /* Check whether any deferred clear flags are set */
++   boolean has_clear = FALSE;
++   if (tc->clear_flags && tc->clear_flags_size > 0) {
++      const unsigned nwords = tc->clear_flags_size / sizeof(uint);
++      for (unsigned i = 0; i < nwords; i++) {
++         if (tc->clear_flags[i] != 0) {
++            has_clear = TRUE;
++            break;
++         }
++      }
++   }
++   if (!has_clear) return;
++
++   /* Fast pure-integer tile clear directly into transfer_map[0] */
++   struct pipe_transfer *pt = tc->transfer[0];
++   uint8_t *dst_base = (uint8_t *)tc->transfer_map[0];
++   if (!pt || !dst_base) {
++      sp_flush_tile_cache(tc);
++      return;
++   }
++   const unsigned dst_stride = pt->stride;
++   const uint w = pt->box.width;
++   const uint h = pt->box.height;
++   const uint32_t cr = cmu_clamp_u8(tc->clear_color.f[0]);
++   const uint32_t cg = cmu_clamp_u8(tc->clear_color.f[1]);
++   const uint32_t cb = cmu_clamp_u8(tc->clear_color.f[2]);
++   const uint32_t ca = dst_opaque ? 255u : cmu_clamp_u8(tc->clear_color.f[3]);
++   const uint32_t pix = dst_bgra
++      ? (cb | (cg << 8) | (cr << 16) | (ca << 24))
++      : (cr | (cg << 8) | (cb << 16) | (ca << 24));
++
++   /* Check if clear_flags bitmap is still untouched from sp_tile_cache_clear() (all 0xFF).
++    * Checking every word avoids 2D row-stride mismatch and bounds issues. */
++   const unsigned nwords = tc->clear_flags_size / sizeof(uint);
++   boolean all_cleared = (nwords > 0);
++   for (unsigned i = 0; i < nwords; i++) {
++      if (tc->clear_flags[i] != ~0u) {
++         all_cleared = FALSE;
++         break;
++      }
++   }
++   if (!all_cleared) {
++      sp_flush_tile_cache(tc);
++      return;
++   }
++   if (pix == 0u) {
++      if (dst_stride == w * 4u) {
++         memset(dst_base, 0, (size_t)h * dst_stride);
++      } else {
++         for (uint y = 0; y < h; y++)
++            memset(dst_base + (size_t)y * dst_stride, 0, (size_t)w * 4u);
++      }
++   } else {
++      for (uint y = 0; y < h; y++) {
++         uint32_t *row = (uint32_t *)(dst_base + (size_t)y * dst_stride);
++         for (uint x = 0; x < w; x++) row[x] = pix;
++      }
++   }
++   memset(tc->clear_flags, 0, tc->clear_flags_size);
++   tc->last_tile_addr.bits.invalid = 1;
++}
++
++static void cmu_stat_miss(int reason, struct softpipe_context *sp, uint nr, unsigned prim)
++{
++   static int enabled = -1;
++   static unsigned counts[20];
++   static unsigned total_misses = 0;
++   if (enabled == -1) enabled = (getenv("CMU_SP_STATS") != NULL);
++   if (!enabled) return;
++   unsigned cnt = 0;
++   if (reason >= 0 && reason < 20) cnt = ++counts[reason];
++   total_misses++;
++   if (cnt <= 3 || (total_misses % 200) == 0) {
++      const struct tgsi_shader_info *fi = sp->fs_variant ? &sp->fs_variant->info : NULL;
++      fprintf(stderr,
++              "CMU_SP_MISS r=%d cnt=%u tot=%u prim=%u nr=%u vatt=%u fs_ins=%u fs_in=%u tex=%u mul=%u mov=%u blend=%d\n",
++              reason, cnt, total_misses, prim, nr, sp->vertex_info.num_attribs,
++              fi ? fi->num_instructions : 0, fi ? fi->num_inputs : 0,
++              fi ? fi->opcode_count[TGSI_OPCODE_TEX] : 0,
++              fi ? fi->opcode_count[TGSI_OPCODE_MUL] : 0,
++              fi ? fi->opcode_count[TGSI_OPCODE_MOV] : 0,
++              (sp->blend && sp->blend->rt[0].blend_enable) ? (int)sp->blend->rt[0].rgb_src_factor : -1);
++      if (reason == 7 && sp->fs_variant && sp->fs_variant->tokens) {
++         static const void *dumped[8];
++         static int ndumped = 0;
++         boolean seen = FALSE;
++         for (int d = 0; d < ndumped; d++) if (dumped[d] == sp->fs_variant) seen = TRUE;
++         if (!seen && ndumped < 8) {
++            dumped[ndumped++] = sp->fs_variant;
++            fprintf(stderr, "CMU_SP_TGSI_DUMP_BEGIN id=%d\n", ndumped);
++            tgsi_dump(sp->fs_variant->tokens, 0);
++            fprintf(stderr, "CMU_SP_TGSI_DUMP_END id=%d\n", ndumped);
++            fflush(stderr);
++         }
++      }
++   }
++}
++
++#define CMU_DIV255(x) (((x) + 128u + (((x) + 128u) >> 8)) >> 8)
++
++static inline boolean cmu_fmt_is_1byte(enum pipe_format fmt)
++{
++   switch (fmt) {
++   case PIPE_FORMAT_A8_UNORM:
++   case PIPE_FORMAT_L8_UNORM:
++   case PIPE_FORMAT_I8_UNORM:
++   case PIPE_FORMAT_R8_UNORM:
++      return TRUE;
++   default:
++      return FALSE;
++   }
++}
++
++/* Compute (weight_byte, bias_255) for a 1-byte texture after format mapping,
++ * sampler view swizzle, and DP4 with CONST[0][0] = (w0,w1,w2,w3).
++ * Result mask = CMU_DIV255(raw_byte * byte_w + byte_bias * 255). */
++static inline void cmu_1byte_dp4_weights(enum pipe_format fmt,
++                                         const struct pipe_sampler_view *sv,
++                                         uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
++                                         uint32_t *out_w, uint32_t *out_bias)
++{
++   /* Base channel role of raw byte before swizzle: 0=zero, 1=raw, 2=one(255) */
++   uint8_t base[4] = {0, 0, 0, 2};
++   switch (fmt) {
++   case PIPE_FORMAT_A8_UNORM: base[0]=0; base[1]=0; base[2]=0; base[3]=1; break;
++   case PIPE_FORMAT_L8_UNORM: base[0]=1; base[1]=1; base[2]=1; base[3]=2; break;
++   case PIPE_FORMAT_I8_UNORM: base[0]=1; base[1]=1; base[2]=1; base[3]=1; break;
++   case PIPE_FORMAT_R8_UNORM: base[0]=1; base[1]=0; base[2]=0; base[3]=2; break;
++   default: break;
++   }
++   uint8_t sw[4] = { sv->swizzle_r, sv->swizzle_g, sv->swizzle_b, sv->swizzle_a };
++   uint32_t ws[4] = { w0, w1, w2, w3 };
++   uint32_t bw = 0, bb = 0;
++   for (int i = 0; i < 4; i++) {
++      uint8_t role = 0;
++      if (sw[i] <= PIPE_SWIZZLE_W) role = base[sw[i]];
++      else if (sw[i] == PIPE_SWIZZLE_1) role = 2;
++      else role = 0;
++      if (role == 1) bw += ws[i];
++      else if (role == 2) bb += ws[i];
++   }
++   *out_w = bw;
++   *out_bias = bb;
++}
++
 +/* Fast integer path for axis-aligned 2D textured quads matching Opera's
-+ * gl_FragColor = texture2D(src, tc) * vert_color shader. Falls back to
-+ * full softpipe for any unsupported shader, blend, transform, or format. */
++ * RGBA blit shader (MOV/TEX/MUL/MOV/END) and glyph/alpha-mask shader
++ * (MOV/TEX/DP4/MUL/MOV/END). Falls back cleanly to full softpipe otherwise. */
 +static boolean
 +cmu_try_fast_2d_quads(struct softpipe_vbuf_render *cvbr,
 +                      const ushort *indices, uint nr)
 +{
 +   static int disabled = -1;
++   static int stats_on = -1;
++   static unsigned hit_draws = 0;
++   static uint64_t hit_pixels = 0;
 +   if (disabled == -1) disabled = (getenv("CMU_SP_NO_FASTPATH") != NULL);
++   if (stats_on == -1) stats_on = (getenv("CMU_SP_STATS") != NULL);
 +   if (disabled) return FALSE;
 +
 +   struct softpipe_context *sp = cvbr->softpipe;
-+   if (sp->framebuffer.nr_cbufs != 1 || !sp->framebuffer.cbufs[0]) return FALSE;
-+   if (!sp->cbuf_cache[0] || !sp->cbuf_cache[0]->num_maps || !sp->cbuf_cache[0]->transfer_map[0]) return FALSE;
-+   if (sp->active_statistics_queries) return FALSE;
-+   if (sp->rasterizer && sp->rasterizer->poly_stipple_enable) return FALSE;
++   if (sp->framebuffer.nr_cbufs != 1 || !sp->framebuffer.cbufs[0]) { cmu_stat_miss(1, sp, nr, cvbr->prim); return FALSE; }
++   if (!sp->cbuf_cache[0] || !sp->cbuf_cache[0]->num_maps || !sp->cbuf_cache[0]->transfer_map[0]) { cmu_stat_miss(2, sp, nr, cvbr->prim); return FALSE; }
++   if (sp->active_statistics_queries) { cmu_stat_miss(3, sp, nr, cvbr->prim); return FALSE; }
++   if (sp->rasterizer && (sp->rasterizer->poly_stipple_enable || sp->rasterizer->cull_face != PIPE_FACE_NONE)) { cmu_stat_miss(4, sp, nr, cvbr->prim); return FALSE; }
 +   if (sp->depth_stencil &&
 +       (sp->depth_stencil->depth.enabled ||
 +        sp->depth_stencil->stencil[0].enabled ||
 +        sp->depth_stencil->stencil[1].enabled ||
-+        sp->depth_stencil->alpha.enabled)) return FALSE;
-+   if (!sp->fs_variant) return FALSE;
++        sp->depth_stencil->alpha.enabled)) { cmu_stat_miss(5, sp, nr, cvbr->prim); return FALSE; }
++   if (!sp->fs_variant) { cmu_stat_miss(6, sp, nr, cvbr->prim); return FALSE; }
 +
++   /* shader_mode: 0 = RGBA texture*color (5 ins), 1 = DP4 mask*color (6 ins) */
++   int shader_mode = -1;
 +   const struct tgsi_shader_info *fi = &sp->fs_variant->info;
-+   if (fi->num_instructions != 5 || fi->num_inputs != 2 || fi->num_outputs != 1 ||
-+       fi->opcode_count[TGSI_OPCODE_TEX] != 1 ||
-+       fi->opcode_count[TGSI_OPCODE_MUL] != 1 ||
-+       fi->opcode_count[TGSI_OPCODE_MOV] != 2) return FALSE;
++   if (fi->num_instructions == 5 && fi->num_inputs == 2 && fi->num_outputs == 1 &&
++       fi->opcode_count[TGSI_OPCODE_TEX] == 1 &&
++       fi->opcode_count[TGSI_OPCODE_MUL] == 1 &&
++       fi->opcode_count[TGSI_OPCODE_MOV] == 2) {
++      shader_mode = 0;
++   } else if (fi->num_instructions == 6 && fi->num_inputs == 2 && fi->num_outputs == 1 &&
++              fi->opcode_count[TGSI_OPCODE_TEX] == 1 &&
++              fi->opcode_count[TGSI_OPCODE_DP4] == 1 &&
++              fi->opcode_count[TGSI_OPCODE_MUL] == 1 &&
++              fi->opcode_count[TGSI_OPCODE_MOV] == 2) {
++      shader_mode = 1;
++   } else {
++      cmu_stat_miss(7, sp, nr, cvbr->prim);
++      return FALSE;
++   }
 +
-+   if (sp->vertex_info.num_attribs != 3) return FALSE;
-+   if (sp->num_sampler_views[PIPE_SHADER_FRAGMENT] < 1) return FALSE;
++   uint32_t dp_w0 = 0, dp_w1 = 0, dp_w2 = 0, dp_w3 = 0;
++   if (shader_mode == 1) {
++      if (!sp->mapped_constants[PIPE_SHADER_FRAGMENT][0] ||
++          sp->const_buffer_size[PIPE_SHADER_FRAGMENT][0] < 16) {
++         cmu_stat_miss(7, sp, nr, cvbr->prim);
++         return FALSE;
++      }
++      const float *c = (const float *)sp->mapped_constants[PIPE_SHADER_FRAGMENT][0];
++      if (c[0] < -1e-4f || c[0] > 1.0001f || c[1] < -1e-4f || c[1] > 1.0001f ||
++          c[2] < -1e-4f || c[2] > 1.0001f || c[3] < -1e-4f || c[3] > 1.0001f) {
++         cmu_stat_miss(7, sp, nr, cvbr->prim);
++         return FALSE;
++      }
++      dp_w0 = cmu_clamp_u8(c[0]);
++      dp_w1 = cmu_clamp_u8(c[1]);
++      dp_w2 = cmu_clamp_u8(c[2]);
++      dp_w3 = cmu_clamp_u8(c[3]);
++   }
++
++   if (sp->vertex_info.num_attribs != 3) { cmu_stat_miss(8, sp, nr, cvbr->prim); return FALSE; }
++   if (sp->num_sampler_views[PIPE_SHADER_FRAGMENT] < 1) { cmu_stat_miss(9, sp, nr, cvbr->prim); return FALSE; }
 +   const struct pipe_sampler_view *sv = sp->sampler_views[PIPE_SHADER_FRAGMENT][0];
 +   if (!sv || !sv->texture || sv->texture->target != PIPE_TEXTURE_2D ||
-+       sv->u.tex.first_level != 0 || sv->u.tex.first_layer != 0) return FALSE;
-+   if (sv->swizzle_r != PIPE_SWIZZLE_X || sv->swizzle_g != PIPE_SWIZZLE_Y ||
-+       sv->swizzle_b != PIPE_SWIZZLE_Z) return FALSE;
++       sv->u.tex.first_level != 0 || sv->u.tex.first_layer != 0) { cmu_stat_miss(10, sp, nr, cvbr->prim); return FALSE; }
 +
 +   struct softpipe_resource *src_res = softpipe_resource(sv->texture);
-+   if (!src_res->data) return FALSE;
++   if (!src_res->data) { cmu_stat_miss(12, sp, nr, cvbr->prim); return FALSE; }
 +
 +   boolean dst_bgra = FALSE, dst_opaque = FALSE;
 +   boolean src_bgra = FALSE, src_opaque = FALSE;
++   boolean src_is_1byte = FALSE;
++   uint32_t byte_w = 0, byte_bias = 0;
 +   const struct pipe_surface *cb = sp->framebuffer.cbufs[0];
-+   if (!cmu_fmt_is_8888(cb->format, &dst_bgra, &dst_opaque)) return FALSE;
-+   if (!cmu_fmt_is_8888(sv->texture->format, &src_bgra, &src_opaque)) return FALSE;
-+   if (sv->swizzle_a == PIPE_SWIZZLE_1) src_opaque = TRUE;
++   if (!cmu_fmt_is_8888(cb->format, &dst_bgra, &dst_opaque)) { cmu_stat_miss(13, sp, nr, cvbr->prim); return FALSE; }
++   if (cmu_fmt_is_8888(sv->texture->format, &src_bgra, &src_opaque)) {
++      if (sv->swizzle_r != PIPE_SWIZZLE_X || sv->swizzle_g != PIPE_SWIZZLE_Y ||
++          sv->swizzle_b != PIPE_SWIZZLE_Z ||
++          (sv->swizzle_a != PIPE_SWIZZLE_W && sv->swizzle_a != PIPE_SWIZZLE_1)) { cmu_stat_miss(11, sp, nr, cvbr->prim); return FALSE; }
++      if (sv->swizzle_a == PIPE_SWIZZLE_1) src_opaque = TRUE;
++   } else if (shader_mode == 1 && cmu_fmt_is_1byte(sv->texture->format)) {
++      src_is_1byte = TRUE;
++      cmu_1byte_dp4_weights(sv->texture->format, sv, dp_w0, dp_w1, dp_w2, dp_w3, &byte_w, &byte_bias);
++   } else {
++      cmu_stat_miss(14, sp, nr, cvbr->prim);
++      return FALSE;
++   }
 +
 +   /* Blend mode: 0 = opaque, 1 = premul SRC_OVER (ONE, INV_SRC_ALPHA), 2 = straight SRC_OVER (SRC_ALPHA, INV_SRC_ALPHA) */
 +   int blend_mode = 0;
 +   if (sp->blend) {
-+      if (sp->blend->logicop_enable) return FALSE;
++      if (sp->blend->logicop_enable) { cmu_stat_miss(15, sp, nr, cvbr->prim); return FALSE; }
 +      const struct pipe_rt_blend_state *rt = &sp->blend->rt[0];
-+      if ((rt->colormask & 0xFu) != 0xFu) return FALSE;
++      if ((rt->colormask & 0xFu) != 0xFu) { cmu_stat_miss(15, sp, nr, cvbr->prim); return FALSE; }
 +      if (rt->blend_enable) {
-+         if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD) return FALSE;
++         if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD) { cmu_stat_miss(15, sp, nr, cvbr->prim); return FALSE; }
 +         if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
 +             rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
 +             rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
@@ -99,11 +306,16 @@
 +            blend_mode = 1;
 +         } else if (rt->rgb_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA &&
 +                    rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
-+                    (rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE ||
-+                     rt->alpha_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA) &&
++                    rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
 +                    rt->alpha_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA) {
 +            blend_mode = 2;
++         } else if (rt->rgb_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA &&
++                    rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
++                    rt->alpha_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA &&
++                    rt->alpha_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA) {
++            blend_mode = 3;
 +         } else {
++            cmu_stat_miss(15, sp, nr, cvbr->prim);
 +            return FALSE;
 +         }
 +      }
@@ -116,6 +328,7 @@
 +   } else if ((cvbr->prim == PIPE_PRIM_TRIANGLE_STRIP || cvbr->prim == PIPE_PRIM_TRIANGLE_FAN) && nr == 4) {
 +      quad_step = 4; num_quads = 1;
 +   } else {
++      cmu_stat_miss(16, sp, nr, cvbr->prim);
 +      return FALSE;
 +   }
 +
@@ -192,18 +405,22 @@
 +             fabsf(corners[k][1][1] - c0g) > 1e-3f ||
 +             fabsf(corners[k][1][2] - c0b) > 1e-3f ||
 +             fabsf(corners[k][1][3] - c0a) > 1e-3f) {
-+            if (quads != stack_quads) free(quads); return FALSE;
++            if (quads != stack_quads) free(quads);
++            cmu_stat_miss(17, sp, nr, cvbr->prim);
++            return FALSE;
 +         }
 +         float u = corners[k][2][0], tv = corners[k][2][1];
 +         if (u < -0.001f || u > 1.001f || tv < -0.001f || tv > 1.001f) {
-+            if (quads != stack_quads) free(quads); return FALSE;
++            if (quads != stack_quads) free(quads);
++            cmu_stat_miss(18, sp, nr, cvbr->prim);
++            return FALSE;
 +         }
-+         if (is_l) { if (!has_ul) { u_left = u; has_ul = TRUE; } else if (fabsf(u - u_left) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
-+         if (is_r) { if (!has_ur) { u_right = u; has_ur = TRUE; } else if (fabsf(u - u_right) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
-+         if (is_t) { if (!has_vt) { v_top = tv; has_vt = TRUE; } else if (fabsf(tv - v_top) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
-+         if (is_b) { if (!has_vb) { v_bot = tv; has_vb = TRUE; } else if (fabsf(tv - v_bot) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
++         if (is_l) { if (!has_ul) { u_left = u; has_ul = TRUE; } else if (fabsf(u - u_left) > 1e-3f) { if (quads != stack_quads) free(quads); cmu_stat_miss(19, sp, nr, cvbr->prim); return FALSE; } }
++         if (is_r) { if (!has_ur) { u_right = u; has_ur = TRUE; } else if (fabsf(u - u_right) > 1e-3f) { if (quads != stack_quads) free(quads); cmu_stat_miss(19, sp, nr, cvbr->prim); return FALSE; } }
++         if (is_t) { if (!has_vt) { v_top = tv; has_vt = TRUE; } else if (fabsf(tv - v_top) > 1e-3f) { if (quads != stack_quads) free(quads); cmu_stat_miss(19, sp, nr, cvbr->prim); return FALSE; } }
++         if (is_b) { if (!has_vb) { v_bot = tv; has_vb = TRUE; } else if (fabsf(tv - v_bot) > 1e-3f) { if (quads != stack_quads) free(quads); cmu_stat_miss(19, sp, nr, cvbr->prim); return FALSE; } }
 +      }
-+      if (mask != 0xF) { if (quads != stack_quads) free(quads); return FALSE; }
++      if (mask != 0xF) { if (quads != stack_quads) free(quads); cmu_stat_miss(19, sp, nr, cvbr->prim); return FALSE; }
 +      quads[q].x0 = minx; quads[q].y0 = miny; quads[q].x1 = maxx; quads[q].y1 = maxy;
 +      quads[q].u0 = u_left; quads[q].v0 = v_top; quads[q].u1 = u_right; quads[q].v1 = v_bot;
 +      quads[q].cr = cmu_clamp_u8(c0r);
@@ -212,8 +429,8 @@
 +      quads[q].ca = cmu_clamp_u8(c0a);
 +   }
 +
-+   /* Flush softpipe tile cache so transfer_map[0] has all prior draws & clears */
-+   sp_flush_tile_cache(sp->cbuf_cache[0]);
++   /* Fast integer flush for cbuf_cache[0] (skips 64KB scratch clear when clean!) */
++   cmu_flush_cbuf_fast(sp->cbuf_cache[0], dst_bgra, dst_opaque);
 +
 +   uint8_t *dst_base = (uint8_t *)sp->cbuf_cache[0]->transfer_map[0];
 +   const unsigned dst_stride = sp->cbuf_cache[0]->transfer[0]->stride;
@@ -221,12 +438,22 @@
 +   const unsigned src_stride = src_res->stride[0];
 +   const int tex_w = (int)sv->texture->width0;
 +   const int tex_h = (int)sv->texture->height0;
++   if (tex_w <= 0 || tex_h <= 0 || !sp->cbuf_cache[0]->transfer[0]) {
++      if (quads != stack_quads) free(quads);
++      return FALSE;
++   }
++   const int dst_w = (int)sp->cbuf_cache[0]->transfer[0]->box.width;
++   const int dst_h = (int)sp->cbuf_cache[0]->transfer[0]->box.height;
 +
 +   const struct pipe_scissor_state *clip = &sp->cliprect[0];
-+   const int clip_x0 = (int)clip->minx;
-+   const int clip_y0 = (int)clip->miny;
-+   const int clip_x1 = (int)clip->maxx;
-+   const int clip_y1 = (int)clip->maxy;
++   int clip_x0 = (int)clip->minx;
++   int clip_y0 = (int)clip->miny;
++   int clip_x1 = (int)clip->maxx;
++   int clip_y1 = (int)clip->maxy;
++   if (clip_x0 < 0) clip_x0 = 0;
++   if (clip_y0 < 0) clip_y0 = 0;
++   if (clip_x1 > dst_w) clip_x1 = dst_w;
++   if (clip_y1 > dst_h) clip_y1 = dst_h;
 +   const boolean swap_rb = (src_bgra != dst_bgra);
 +
 +   for (uint q = 0; q < num_quads; q++) {
@@ -245,18 +472,18 @@
 +      const uint32_t cr = qd->cr, cg = qd->cg, cb_c = qd->cb, ca = qd->ca;
 +      const boolean unit_color = (cr == 255 && cg == 255 && cb_c == 255 && ca == 255);
 +
-+      /* Solid fill fast path (1x1 texture or zero color) */
-+      if ((tex_w == 1 && tex_h == 1) || (cr == 0 && cg == 0 && cb_c == 0 && ca == 0)) {
++      /* Solid fill fast path (1x1 texture or zero color, RGBA shader mode 0) */
++      if (shader_mode == 0 && ((tex_w == 1 && tex_h == 1) || (cr == 0 && cg == 0 && cb_c == 0 && ca == 0))) {
 +         uint32_t spix = *(const uint32_t *)src_base;
 +         uint32_t sr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
 +         uint32_t sg = (spix >> 8) & 0xFFu;
 +         uint32_t sb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
 +         uint32_t sa = src_opaque ? 255u : ((spix >> 24) & 0xFFu);
-+         sr = (sr * cr + 128u) >> 8;
-+         sg = (sg * cg + 128u) >> 8;
-+         sb = (sb * cb_c + 128u) >> 8;
-+         sa = (sa * ca + 128u) >> 8;
-+         if (blend_mode == 0 || (blend_mode == 1 && sa == 255u) || (blend_mode == 2 && sa == 255u)) {
++         sr = CMU_DIV255(sr * cr);
++         sg = CMU_DIV255(sg * cg);
++         sb = CMU_DIV255(sb * cb_c);
++         sa = CMU_DIV255(sa * ca);
++         if (blend_mode == 0 || sa == 255u) {
 +            uint32_t outp = dst_bgra
 +               ? (sb | (sg << 8) | (sr << 16) | ((dst_opaque ? 255u : sa) << 24))
 +               : (sr | (sg << 8) | (sb << 16) | ((dst_opaque ? 255u : sa) << 24));
@@ -269,7 +496,7 @@
 +               }
 +            }
 +            continue;
-+         } else if (sa == 0u && blend_mode == 2) {
++         } else if (sa == 0u && blend_mode >= 2) {
 +            continue;
 +         }
 +      }
@@ -280,8 +507,8 @@
 +      float u_start = qd->u0 * (float)tex_w + ((float)ix0 + 0.5f - qd->x0) * du_dx;
 +      float v_start = qd->v0 * (float)tex_h + ((float)iy0 + 0.5f - qd->y0) * dv_dy;
 +
-+      /* Ultra-fast 1:1 unblended unit-color copy */
-+      if (blend_mode == 0 && unit_color &&
++      /* Ultra-fast 1:1 unblended unit-color copy (RGBA mode 0) */
++      if (shader_mode == 0 && blend_mode == 0 && unit_color &&
 +          fabsf(du_dx - 1.0f) < 1e-3f && fabsf(dv_dy - 1.0f) < 1e-3f) {
 +         int sx0 = (int)floorf(u_start);
 +         int sy0 = (int)floorf(v_start);
@@ -309,7 +536,7 @@
 +         }
 +      }
 +
-+      /* General pure-integer 16.16 fixed-point loop (supports scaling, tint/alpha, SRC_OVER) */
++      /* General pure-integer 16.16 fixed-point loop (supports RGBA blit, DP4 glyph mask, scaling, tint/alpha, SRC_OVER) */
 +      int32_t u_step = (int32_t)(du_dx * 65536.0f);
 +      int32_t v_step = (int32_t)(dv_dy * 65536.0f);
 +      int32_t u0_fp = (int32_t)(u_start * 65536.0f);
@@ -319,7 +546,8 @@
 +         int sy = v_fp >> 16;
 +         if (sy < 0) sy = 0;
 +         else if (sy >= tex_h) sy = tex_h - 1;
-+         const uint32_t *srow = (const uint32_t *)(src_base + (size_t)sy * src_stride);
++         const uint8_t *srow_bytes = src_base + (size_t)sy * src_stride;
++         const uint32_t *srow = (const uint32_t *)srow_bytes;
 +         uint32_t *drow = (uint32_t *)(dst_base + (size_t)y * dst_stride) + ix0;
 +         int32_t u_fp = u0_fp;
 +
@@ -327,22 +555,43 @@
 +            int sx = u_fp >> 16;
 +            if (sx < 0) sx = 0;
 +            else if (sx >= tex_w) sx = tex_w - 1;
-+            uint32_t spix = srow[sx];
 +
-+            uint32_t sr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
-+            uint32_t sg = (spix >> 8) & 0xFFu;
-+            uint32_t sb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
-+            uint32_t sa = src_opaque ? 255u : ((spix >> 24) & 0xFFu);
-+
-+            if (!unit_color) {
-+               sr = (sr * cr + 128u) >> 8;
-+               sg = (sg * cg + 128u) >> 8;
-+               sb = (sb * cb_c + 128u) >> 8;
-+               sa = (sa * ca + 128u) >> 8;
++            uint32_t sr, sg, sb, sa;
++            if (shader_mode == 1) {
++               uint32_t mask;
++               if (src_is_1byte) {
++                  uint32_t bv = srow_bytes[sx];
++                  mask = CMU_DIV255(bv * byte_w + byte_bias * 255u);
++               } else {
++                  uint32_t spix = srow[sx];
++                  uint32_t tr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
++                  uint32_t tg = (spix >> 8) & 0xFFu;
++                  uint32_t tb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
++                  uint32_t ta = src_opaque ? 255u : ((spix >> 24) & 0xFFu);
++                  mask = CMU_DIV255(tr * dp_w0 + tg * dp_w1 + tb * dp_w2 + ta * dp_w3);
++               }
++               if (mask > 255u) mask = 255u;
++               if (mask == 0u && blend_mode != 0) continue;
++               sr = CMU_DIV255(cr * mask);
++               sg = CMU_DIV255(cg * mask);
++               sb = CMU_DIV255(cb_c * mask);
++               sa = CMU_DIV255(ca * mask);
++            } else {
++               uint32_t spix = srow[sx];
++               sr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
++               sg = (spix >> 8) & 0xFFu;
++               sb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
++               sa = src_opaque ? 255u : ((spix >> 24) & 0xFFu);
++               if (!unit_color) {
++                  sr = CMU_DIV255(sr * cr);
++                  sg = CMU_DIV255(sg * cg);
++                  sb = CMU_DIV255(sb * cb_c);
++                  sa = CMU_DIV255(sa * ca);
++               }
 +            }
 +
 +            if (blend_mode != 0) {
-+               if (sa == 0u && blend_mode == 2) continue;
++               if (sa == 0u && blend_mode >= 2) continue;
 +               if (sa == 0u && blend_mode == 1 && sr == 0u && sg == 0u && sb == 0u) continue;
 +               if (sa < 255u) {
 +                  uint32_t dpix = drow[x];
@@ -352,17 +601,18 @@
 +                  uint32_t da = dst_opaque ? 255u : ((dpix >> 24) & 0xFFu);
 +                  uint32_t inv_a = 255u - sa;
 +                  if (blend_mode == 1) {
-+                     /* Premultiplied SRC_OVER: out = src + dst * (1 - sa) */
-+                     sr += (dr * inv_a + 128u) >> 8; if (sr > 255u) sr = 255u;
-+                     sg += (dg * inv_a + 128u) >> 8; if (sg > 255u) sg = 255u;
-+                     sb += (db * inv_a + 128u) >> 8; if (sb > 255u) sb = 255u;
-+                     sa += (da * inv_a + 128u) >> 8; if (sa > 255u) sa = 255u;
++                     sr += CMU_DIV255(dr * inv_a); if (sr > 255u) sr = 255u;
++                     sg += CMU_DIV255(dg * inv_a); if (sg > 255u) sg = 255u;
++                     sb += CMU_DIV255(db * inv_a); if (sb > 255u) sb = 255u;
++                     sa += CMU_DIV255(da * inv_a); if (sa > 255u) sa = 255u;
 +                  } else {
-+                     /* Straight SRC_OVER: out = src*sa + dst*(1 - sa) */
-+                     sr = (sr * sa + dr * inv_a + 128u) >> 8;
-+                     sg = (sg * sa + dg * inv_a + 128u) >> 8;
-+                     sb = (sb * sa + db * inv_a + 128u) >> 8;
-+                     sa = sa + ((da * inv_a + 128u) >> 8); if (sa > 255u) sa = 255u;
++                     sr = CMU_DIV255(sr * sa + dr * inv_a);
++                     sg = CMU_DIV255(sg * sa + dg * inv_a);
++                     sb = CMU_DIV255(sb * sa + db * inv_a);
++                     sa = (blend_mode == 3)
++                        ? CMU_DIV255(sa * sa + da * inv_a)
++                        : (sa + CMU_DIV255(da * inv_a));
++                     if (sa > 255u) sa = 255u;
 +                  }
 +               }
 +            }
@@ -374,12 +624,25 @@
 +      }
 +   }
 +
++   if (stats_on) {
++      hit_draws++;
++      for (uint q = 0; q < num_quads; q++) {
++         int qw = (int)ceilf(quads[q].x1 - 0.5f) - (int)ceilf(quads[q].x0 - 0.5f);
++         int qh = (int)ceilf(quads[q].y1 - 0.5f) - (int)ceilf(quads[q].y0 - 0.5f);
++         if (qw > 0 && qh > 0) hit_pixels += (uint64_t)qw * (uint64_t)qh;
++      }
++      if ((hit_draws % 250) == 0) {
++         fprintf(stderr, "CMU_SP_HIT draws=%u pixels=%llu\n", hit_draws, (unsigned long long)hit_pixels);
++      }
++   }
 +   if (quads != stack_quads) free(quads);
 +   return TRUE;
- }
++}
++
  
- 
-@@ -167,6 +532,7 @@
+ /**
+  * draw elements / indexed primitives
+@@ -167,6 +795,7 @@
     const boolean flatshade_first = softpipe->rasterizer->flatshade_first;
     unsigned i;
  
@@ -387,7 +650,7 @@
     switch (cvbr->prim) {
     case PIPE_PRIM_POINTS:
        for (i = 0; i < nr; i++) {
-@@ -364,6 +730,7 @@
+@@ -364,6 +993,7 @@
     const boolean flatshade_first = softpipe->rasterizer->flatshade_first;
     unsigned i;
  

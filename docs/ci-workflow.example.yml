@@ -22,4 +22,4 @@ jobs:
           ./cmu-sim doctor
       - name: Verify zero hardcoded home paths
         run: |
-          ! grep -rnE "/home/[a-zA-Z0-9_-]+/" cmu_sim/ guest/ mesa/ qemu/ tests/ docs/ README.md
+          ! grep -rnE "/home/[a-zA-Z0-9_-]+/" cmu_sim/ guest/ mesa/ qemu/ site/ tests/ docs/ README.md
