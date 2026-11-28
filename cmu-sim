@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Thin CLI entrypoint for running open-connect-sim directly from a git checkout."""
+
+from cmu_sim.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

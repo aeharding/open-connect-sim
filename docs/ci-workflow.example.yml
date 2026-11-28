@@ -1,0 +1,25 @@
+# Copy this file to .github/workflows/ci.yml to enable GitHub Actions CI.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python and C11/ASan unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Verify CLI help and doctor
+        run: |
+          ./cmu-sim --version
+          ./cmu-sim doctor
+      - name: Verify zero hardcoded home paths
+        run: |
+          ! grep -rnE "/home/[a-zA-Z0-9_-]+/" cmu_sim/ guest/ mesa/ qemu/ tests/ docs/ README.md

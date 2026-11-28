@@ -1,0 +1,397 @@
+--- a/src/gallium/drivers/softpipe/sp_prim_vbuf.c
++++ b/src/gallium/drivers/softpipe/sp_prim_vbuf.c
+@@ -40,6 +40,12 @@
+ #include "sp_setup.h"
+ #include "sp_state.h"
+ #include "sp_prim_vbuf.h"
++#include "sp_tile_cache.h"
++#include "sp_texture.h"
++#include "util/u_format.h"
++#include <math.h>
++#include <string.h>
++#include <stdlib.h>
+ #include "draw/draw_context.h"
+ #include "draw/draw_vbuf.h"
+ #include "util/u_memory.h"
+@@ -150,6 +156,365 @@
+                                int stride )
+ {
+    return (cptrf4)((char *)vertex_buffer + index * stride);
++}
++
++static inline uint32_t cmu_clamp_u8(float f)
++{
++   if (f <= 0.0f) return 0u;
++   if (f >= 1.0f) return 255u;
++   return (uint32_t)(f * 255.0f + 0.5f);
++}
++
++static inline boolean cmu_fmt_is_8888(enum pipe_format fmt, boolean *is_bgra, boolean *force_opaque)
++{
++   switch (fmt) {
++   case PIPE_FORMAT_B8G8R8A8_UNORM: *is_bgra = TRUE;  *force_opaque = FALSE; return TRUE;
++   case PIPE_FORMAT_B8G8R8X8_UNORM: *is_bgra = TRUE;  *force_opaque = TRUE;  return TRUE;
++   case PIPE_FORMAT_R8G8B8A8_UNORM: *is_bgra = FALSE; *force_opaque = FALSE; return TRUE;
++   case PIPE_FORMAT_R8G8B8X8_UNORM: *is_bgra = FALSE; *force_opaque = TRUE;  return TRUE;
++   default: return FALSE;
++   }
++}
++
++/* Fast integer path for axis-aligned 2D textured quads matching Opera's
++ * gl_FragColor = texture2D(src, tc) * vert_color shader. Falls back to
++ * full softpipe for any unsupported shader, blend, transform, or format. */
++static boolean
++cmu_try_fast_2d_quads(struct softpipe_vbuf_render *cvbr,
++                      const ushort *indices, uint nr)
++{
++   static int disabled = -1;
++   if (disabled == -1) disabled = (getenv("CMU_SP_NO_FASTPATH") != NULL);
++   if (disabled) return FALSE;
++
++   struct softpipe_context *sp = cvbr->softpipe;
++   if (sp->framebuffer.nr_cbufs != 1 || !sp->framebuffer.cbufs[0]) return FALSE;
++   if (!sp->cbuf_cache[0] || !sp->cbuf_cache[0]->num_maps || !sp->cbuf_cache[0]->transfer_map[0]) return FALSE;
++   if (sp->active_statistics_queries) return FALSE;
++   if (sp->rasterizer && sp->rasterizer->poly_stipple_enable) return FALSE;
++   if (sp->depth_stencil &&
++       (sp->depth_stencil->depth.enabled ||
++        sp->depth_stencil->stencil[0].enabled ||
++        sp->depth_stencil->stencil[1].enabled ||
++        sp->depth_stencil->alpha.enabled)) return FALSE;
++   if (!sp->fs_variant) return FALSE;
++
++   const struct tgsi_shader_info *fi = &sp->fs_variant->info;
++   if (fi->num_instructions != 5 || fi->num_inputs != 2 || fi->num_outputs != 1 ||
++       fi->opcode_count[TGSI_OPCODE_TEX] != 1 ||
++       fi->opcode_count[TGSI_OPCODE_MUL] != 1 ||
++       fi->opcode_count[TGSI_OPCODE_MOV] != 2) return FALSE;
++
++   if (sp->vertex_info.num_attribs != 3) return FALSE;
++   if (sp->num_sampler_views[PIPE_SHADER_FRAGMENT] < 1) return FALSE;
++   const struct pipe_sampler_view *sv = sp->sampler_views[PIPE_SHADER_FRAGMENT][0];
++   if (!sv || !sv->texture || sv->texture->target != PIPE_TEXTURE_2D ||
++       sv->u.tex.first_level != 0 || sv->u.tex.first_layer != 0) return FALSE;
++   if (sv->swizzle_r != PIPE_SWIZZLE_X || sv->swizzle_g != PIPE_SWIZZLE_Y ||
++       sv->swizzle_b != PIPE_SWIZZLE_Z) return FALSE;
++
++   struct softpipe_resource *src_res = softpipe_resource(sv->texture);
++   if (!src_res->data) return FALSE;
++
++   boolean dst_bgra = FALSE, dst_opaque = FALSE;
++   boolean src_bgra = FALSE, src_opaque = FALSE;
++   const struct pipe_surface *cb = sp->framebuffer.cbufs[0];
++   if (!cmu_fmt_is_8888(cb->format, &dst_bgra, &dst_opaque)) return FALSE;
++   if (!cmu_fmt_is_8888(sv->texture->format, &src_bgra, &src_opaque)) return FALSE;
++   if (sv->swizzle_a == PIPE_SWIZZLE_1) src_opaque = TRUE;
++
++   /* Blend mode: 0 = opaque, 1 = premul SRC_OVER (ONE, INV_SRC_ALPHA), 2 = straight SRC_OVER (SRC_ALPHA, INV_SRC_ALPHA) */
++   int blend_mode = 0;
++   if (sp->blend) {
++      if (sp->blend->logicop_enable) return FALSE;
++      const struct pipe_rt_blend_state *rt = &sp->blend->rt[0];
++      if ((rt->colormask & 0xFu) != 0xFu) return FALSE;
++      if (rt->blend_enable) {
++         if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD) return FALSE;
++         if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
++             rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
++             rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
++             rt->alpha_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA) {
++            blend_mode = 1;
++         } else if (rt->rgb_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA &&
++                    rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
++                    (rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE ||
++                     rt->alpha_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA) &&
++                    rt->alpha_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA) {
++            blend_mode = 2;
++         } else {
++            return FALSE;
++         }
++      }
++   }
++
++   /* Only handle batches of 2-triangle quads (6 indices per quad) or single 4-vertex strip/fan */
++   uint quad_step = 0, num_quads = 0;
++   if (cvbr->prim == PIPE_PRIM_TRIANGLES && nr >= 6 && (nr % 6) == 0) {
++      quad_step = 6; num_quads = nr / 6;
++   } else if ((cvbr->prim == PIPE_PRIM_TRIANGLE_STRIP || cvbr->prim == PIPE_PRIM_TRIANGLE_FAN) && nr == 4) {
++      quad_step = 4; num_quads = 1;
++   } else {
++      return FALSE;
++   }
++
++   const unsigned stride = sp->vertex_info.size * sizeof(float);
++   const void *vb = cvbr->vertex_buffer;
++
++   /* Validate all quads in batch BEFORE modifying destination pixels */
++   struct cmu_quad_desc {
++      float x0, y0, x1, y1;
++      float u0, v0, u1, v1;
++      uint32_t cr, cg, cb, ca;
++   };
++   struct cmu_quad_desc stack_quads[16];
++   struct cmu_quad_desc *quads = num_quads <= 16 ? stack_quads : malloc(num_quads * sizeof(*quads));
++   if (!quads) return FALSE;
++
++   for (uint q = 0; q < num_quads; q++) {
++      cptrf4 corners[4];
++      if (quad_step == 6) {
++         uint base = q * 6;
++         cptrf4 v[6];
++         for (int k = 0; k < 6; k++) {
++            uint idx = indices ? indices[base + k] : (base + k);
++            v[k] = get_vert(vb, idx, stride);
++         }
++         /* Collect up to 4 unique vertex pointers/positions */
++         int nc = 0;
++         for (int k = 0; k < 6; k++) {
++            boolean dup = FALSE;
++            for (int j = 0; j < nc; j++) {
++               if (fabsf(v[k][0][0] - corners[j][0][0]) < 1e-3f &&
++                   fabsf(v[k][0][1] - corners[j][0][1]) < 1e-3f) {
++                  dup = TRUE; break;
++               }
++            }
++            if (!dup) {
++               if (nc >= 4) { if (quads != stack_quads) free(quads); return FALSE; }
++               corners[nc++] = v[k];
++            }
++         }
++         if (nc != 4) { if (quads != stack_quads) free(quads); return FALSE; }
++      } else {
++         for (int k = 0; k < 4; k++) {
++            uint idx = indices ? indices[k] : k;
++            corners[k] = get_vert(vb, idx, stride);
++         }
++      }
++
++      float minx = corners[0][0][0], maxx = minx;
++      float miny = corners[0][0][1], maxy = miny;
++      for (int k = 1; k < 4; k++) {
++         if (corners[k][0][0] < minx) minx = corners[k][0][0];
++         if (corners[k][0][0] > maxx) maxx = corners[k][0][0];
++         if (corners[k][0][1] < miny) miny = corners[k][0][1];
++         if (corners[k][0][1] > maxy) maxy = corners[k][0][1];
++      }
++      if (maxx <= minx || maxy <= miny) { if (quads != stack_quads) free(quads); return FALSE; }
++
++      /* Verify exact axis-aligned corners, w==1, flat color, and separable u(x), v(y) */
++      int mask = 0;
++      float u_left = 0, u_right = 0, v_top = 0, v_bot = 0;
++      boolean has_ul = FALSE, has_ur = FALSE, has_vt = FALSE, has_vb = FALSE;
++      const float c0r = corners[0][1][0], c0g = corners[0][1][1], c0b = corners[0][1][2], c0a = corners[0][1][3];
++      for (int k = 0; k < 4; k++) {
++         float x = corners[k][0][0], y = corners[k][0][1], w = corners[k][0][3];
++         if (fabsf(w - 1.0f) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; }
++         boolean is_l = fabsf(x - minx) < 1e-3f;
++         boolean is_r = fabsf(x - maxx) < 1e-3f;
++         boolean is_t = fabsf(y - miny) < 1e-3f;
++         boolean is_b = fabsf(y - maxy) < 1e-3f;
++         if ((!is_l && !is_r) || (!is_t && !is_b)) { if (quads != stack_quads) free(quads); return FALSE; }
++         mask |= 1 << ((is_r ? 1 : 0) | (is_b ? 2 : 0));
++         if (fabsf(corners[k][1][0] - c0r) > 1e-3f ||
++             fabsf(corners[k][1][1] - c0g) > 1e-3f ||
++             fabsf(corners[k][1][2] - c0b) > 1e-3f ||
++             fabsf(corners[k][1][3] - c0a) > 1e-3f) {
++            if (quads != stack_quads) free(quads); return FALSE;
++         }
++         float u = corners[k][2][0], tv = corners[k][2][1];
++         if (u < -0.001f || u > 1.001f || tv < -0.001f || tv > 1.001f) {
++            if (quads != stack_quads) free(quads); return FALSE;
++         }
++         if (is_l) { if (!has_ul) { u_left = u; has_ul = TRUE; } else if (fabsf(u - u_left) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
++         if (is_r) { if (!has_ur) { u_right = u; has_ur = TRUE; } else if (fabsf(u - u_right) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
++         if (is_t) { if (!has_vt) { v_top = tv; has_vt = TRUE; } else if (fabsf(tv - v_top) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
++         if (is_b) { if (!has_vb) { v_bot = tv; has_vb = TRUE; } else if (fabsf(tv - v_bot) > 1e-3f) { if (quads != stack_quads) free(quads); return FALSE; } }
++      }
++      if (mask != 0xF) { if (quads != stack_quads) free(quads); return FALSE; }
++      quads[q].x0 = minx; quads[q].y0 = miny; quads[q].x1 = maxx; quads[q].y1 = maxy;
++      quads[q].u0 = u_left; quads[q].v0 = v_top; quads[q].u1 = u_right; quads[q].v1 = v_bot;
++      quads[q].cr = cmu_clamp_u8(c0r);
++      quads[q].cg = cmu_clamp_u8(c0g);
++      quads[q].cb = cmu_clamp_u8(c0b);
++      quads[q].ca = cmu_clamp_u8(c0a);
++   }
++
++   /* Flush softpipe tile cache so transfer_map[0] has all prior draws & clears */
++   sp_flush_tile_cache(sp->cbuf_cache[0]);
++
++   uint8_t *dst_base = (uint8_t *)sp->cbuf_cache[0]->transfer_map[0];
++   const unsigned dst_stride = sp->cbuf_cache[0]->transfer[0]->stride;
++   const uint8_t *src_base = (const uint8_t *)src_res->data + src_res->level_offset[0];
++   const unsigned src_stride = src_res->stride[0];
++   const int tex_w = (int)sv->texture->width0;
++   const int tex_h = (int)sv->texture->height0;
++
++   const struct pipe_scissor_state *clip = &sp->cliprect[0];
++   const int clip_x0 = (int)clip->minx;
++   const int clip_y0 = (int)clip->miny;
++   const int clip_x1 = (int)clip->maxx;
++   const int clip_y1 = (int)clip->maxy;
++   const boolean swap_rb = (src_bgra != dst_bgra);
++
++   for (uint q = 0; q < num_quads; q++) {
++      const struct cmu_quad_desc *qd = &quads[q];
++      int ix0 = (int)ceilf(qd->x0 - 0.5f);
++      int iy0 = (int)ceilf(qd->y0 - 0.5f);
++      int ix1 = (int)ceilf(qd->x1 - 0.5f);
++      int iy1 = (int)ceilf(qd->y1 - 0.5f);
++      if (ix0 < clip_x0) ix0 = clip_x0;
++      if (iy0 < clip_y0) iy0 = clip_y0;
++      if (ix1 > clip_x1) ix1 = clip_x1;
++      if (iy1 > clip_y1) iy1 = clip_y1;
++      if (ix0 >= ix1 || iy0 >= iy1) continue;
++
++      const int w = ix1 - ix0;
++      const uint32_t cr = qd->cr, cg = qd->cg, cb_c = qd->cb, ca = qd->ca;
++      const boolean unit_color = (cr == 255 && cg == 255 && cb_c == 255 && ca == 255);
++
++      /* Solid fill fast path (1x1 texture or zero color) */
++      if ((tex_w == 1 && tex_h == 1) || (cr == 0 && cg == 0 && cb_c == 0 && ca == 0)) {
++         uint32_t spix = *(const uint32_t *)src_base;
++         uint32_t sr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
++         uint32_t sg = (spix >> 8) & 0xFFu;
++         uint32_t sb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
++         uint32_t sa = src_opaque ? 255u : ((spix >> 24) & 0xFFu);
++         sr = (sr * cr + 128u) >> 8;
++         sg = (sg * cg + 128u) >> 8;
++         sb = (sb * cb_c + 128u) >> 8;
++         sa = (sa * ca + 128u) >> 8;
++         if (blend_mode == 0 || (blend_mode == 1 && sa == 255u) || (blend_mode == 2 && sa == 255u)) {
++            uint32_t outp = dst_bgra
++               ? (sb | (sg << 8) | (sr << 16) | ((dst_opaque ? 255u : sa) << 24))
++               : (sr | (sg << 8) | (sb << 16) | ((dst_opaque ? 255u : sa) << 24));
++            for (int y = iy0; y < iy1; y++) {
++               uint32_t *drow = (uint32_t *)(dst_base + (size_t)y * dst_stride) + ix0;
++               if (outp == 0) {
++                  memset(drow, 0, (size_t)w * 4);
++               } else {
++                  for (int x = 0; x < w; x++) drow[x] = outp;
++               }
++            }
++            continue;
++         } else if (sa == 0u && blend_mode == 2) {
++            continue;
++         }
++      }
++
++      /* Compute fixed-point 16.16 texture coordinate stepping */
++      float du_dx = ((qd->u1 - qd->u0) * (float)tex_w) / (qd->x1 - qd->x0);
++      float dv_dy = ((qd->v1 - qd->v0) * (float)tex_h) / (qd->y1 - qd->y0);
++      float u_start = qd->u0 * (float)tex_w + ((float)ix0 + 0.5f - qd->x0) * du_dx;
++      float v_start = qd->v0 * (float)tex_h + ((float)iy0 + 0.5f - qd->y0) * dv_dy;
++
++      /* Ultra-fast 1:1 unblended unit-color copy */
++      if (blend_mode == 0 && unit_color &&
++          fabsf(du_dx - 1.0f) < 1e-3f && fabsf(dv_dy - 1.0f) < 1e-3f) {
++         int sx0 = (int)floorf(u_start);
++         int sy0 = (int)floorf(v_start);
++         if (sx0 >= 0 && sy0 >= 0 && sx0 + w <= tex_w && sy0 + (iy1 - iy0) <= tex_h) {
++            for (int y = iy0; y < iy1; y++) {
++               uint32_t *drow = (uint32_t *)(dst_base + (size_t)y * dst_stride) + ix0;
++               const uint32_t *srow = (const uint32_t *)(src_base + (size_t)(sy0 + (y - iy0)) * src_stride) + sx0;
++               if (!swap_rb && !src_opaque && !dst_opaque) {
++                  memcpy(drow, srow, (size_t)w * 4);
++               } else if (!swap_rb) {
++                  for (int x = 0; x < w; x++) drow[x] = srow[x] | 0xFF000000u;
++               } else if (src_opaque || dst_opaque) {
++                  for (int x = 0; x < w; x++) {
++                     uint32_t p = srow[x];
++                     drow[x] = (p & 0x0000FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu) | 0xFF000000u;
++                  }
++               } else {
++                  for (int x = 0; x < w; x++) {
++                     uint32_t p = srow[x];
++                     drow[x] = (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
++                  }
++               }
++            }
++            continue;
++         }
++      }
++
++      /* General pure-integer 16.16 fixed-point loop (supports scaling, tint/alpha, SRC_OVER) */
++      int32_t u_step = (int32_t)(du_dx * 65536.0f);
++      int32_t v_step = (int32_t)(dv_dy * 65536.0f);
++      int32_t u0_fp = (int32_t)(u_start * 65536.0f);
++      int32_t v_fp = (int32_t)(v_start * 65536.0f);
++
++      for (int y = iy0; y < iy1; y++, v_fp += v_step) {
++         int sy = v_fp >> 16;
++         if (sy < 0) sy = 0;
++         else if (sy >= tex_h) sy = tex_h - 1;
++         const uint32_t *srow = (const uint32_t *)(src_base + (size_t)sy * src_stride);
++         uint32_t *drow = (uint32_t *)(dst_base + (size_t)y * dst_stride) + ix0;
++         int32_t u_fp = u0_fp;
++
++         for (int x = 0; x < w; x++, u_fp += u_step) {
++            int sx = u_fp >> 16;
++            if (sx < 0) sx = 0;
++            else if (sx >= tex_w) sx = tex_w - 1;
++            uint32_t spix = srow[sx];
++
++            uint32_t sr = src_bgra ? ((spix >> 16) & 0xFFu) : (spix & 0xFFu);
++            uint32_t sg = (spix >> 8) & 0xFFu;
++            uint32_t sb = src_bgra ? (spix & 0xFFu) : ((spix >> 16) & 0xFFu);
++            uint32_t sa = src_opaque ? 255u : ((spix >> 24) & 0xFFu);
++
++            if (!unit_color) {
++               sr = (sr * cr + 128u) >> 8;
++               sg = (sg * cg + 128u) >> 8;
++               sb = (sb * cb_c + 128u) >> 8;
++               sa = (sa * ca + 128u) >> 8;
++            }
++
++            if (blend_mode != 0) {
++               if (sa == 0u && blend_mode == 2) continue;
++               if (sa == 0u && blend_mode == 1 && sr == 0u && sg == 0u && sb == 0u) continue;
++               if (sa < 255u) {
++                  uint32_t dpix = drow[x];
++                  uint32_t dr = dst_bgra ? ((dpix >> 16) & 0xFFu) : (dpix & 0xFFu);
++                  uint32_t dg = (dpix >> 8) & 0xFFu;
++                  uint32_t db = dst_bgra ? (dpix & 0xFFu) : ((dpix >> 16) & 0xFFu);
++                  uint32_t da = dst_opaque ? 255u : ((dpix >> 24) & 0xFFu);
++                  uint32_t inv_a = 255u - sa;
++                  if (blend_mode == 1) {
++                     /* Premultiplied SRC_OVER: out = src + dst * (1 - sa) */
++                     sr += (dr * inv_a + 128u) >> 8; if (sr > 255u) sr = 255u;
++                     sg += (dg * inv_a + 128u) >> 8; if (sg > 255u) sg = 255u;
++                     sb += (db * inv_a + 128u) >> 8; if (sb > 255u) sb = 255u;
++                     sa += (da * inv_a + 128u) >> 8; if (sa > 255u) sa = 255u;
++                  } else {
++                     /* Straight SRC_OVER: out = src*sa + dst*(1 - sa) */
++                     sr = (sr * sa + dr * inv_a + 128u) >> 8;
++                     sg = (sg * sa + dg * inv_a + 128u) >> 8;
++                     sb = (sb * sa + db * inv_a + 128u) >> 8;
++                     sa = sa + ((da * inv_a + 128u) >> 8); if (sa > 255u) sa = 255u;
++                  }
++               }
++            }
++            if (dst_opaque) sa = 255u;
++            drow[x] = dst_bgra
++               ? (sb | (sg << 8) | (sr << 16) | (sa << 24))
++               : (sr | (sg << 8) | (sb << 16) | (sa << 24));
++         }
++      }
++   }
++
++   if (quads != stack_quads) free(quads);
++   return TRUE;
+ }
+ 
+ 
+@@ -167,6 +532,7 @@
+    const boolean flatshade_first = softpipe->rasterizer->flatshade_first;
+    unsigned i;
+ 
++   if (cmu_try_fast_2d_quads(cvbr, indices, nr)) return;
+    switch (cvbr->prim) {
+    case PIPE_PRIM_POINTS:
+       for (i = 0; i < nr; i++) {
+@@ -364,6 +730,7 @@
+    const boolean flatshade_first = softpipe->rasterizer->flatshade_first;
+    unsigned i;
+ 
++   if (cmu_try_fast_2d_quads(cvbr, NULL, nr)) return;
+    switch (cvbr->prim) {
+    case PIPE_PRIM_POINTS:
+       for (i = 0; i < nr; i++) {

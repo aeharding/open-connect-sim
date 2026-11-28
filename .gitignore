@@ -1,0 +1,32 @@
+# Build outputs & caches
+build/
+.cache/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.so
+*.so.*
+*.cpio
+*.cpio.gz
+*.img
+*.snap
+*.snap.gz
+*.png
+*.log
+
+# Local firmware / OEM data (NEVER commit!)
+firmware/
+rootfs/
+*.up
+zImage
+uImage
+data/
+runs/
+private/
+
+# Environment / IDE
+.venv/
+venv/
+.pytest_cache/
+.DS_Store

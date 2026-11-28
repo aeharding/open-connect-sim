@@ -1,0 +1,66 @@
+{
+  "format": "open-connect-sim-mesa-sources-v1",
+  "target_abi": "armel-glibc-2.11-softfp-armv7a",
+  "sources": {
+    "libc6": {
+      "filename": "libc6_2.11.3-4_armel.deb",
+      "sha256": "4c564d8c9a84e3e4a1043d1a6e0077bf9c8f0f96eeb2883248c42bc03aa6e90e",
+      "url": "https://archive.debian.org/debian/pool/main/e/eglibc/libc6_2.11.3-4_armel.deb"
+    },
+    "libc6-dev": {
+      "filename": "libc6-dev_2.11.3-4_armel.deb",
+      "sha256": "675b74fe32f46630445a089fdf528eeb92b64f4cc8491adff7349c8e1f0973e8",
+      "url": "https://archive.debian.org/debian/pool/main/e/eglibc/libc6-dev_2.11.3-4_armel.deb"
+    },
+    "linux-libc-dev": {
+      "filename": "linux-libc-dev_2.6.32-48squeeze6_armel.deb",
+      "sha256": "73dd727bf8af814f15b378c2d40e7265b01be81b952bf9ac5ceee575db84504f",
+      "url": "https://archive.debian.org/debian-security/pool/updates/main/l/linux-2.6/linux-libc-dev_2.6.32-48squeeze6_armel.deb"
+    },
+    "libexpat1": {
+      "filename": "libexpat1_2.0.1-7+squeeze1_armel.deb",
+      "sha256": "c657b5b3b8c56d4ca8e105dbe299960c5059a7e60126dc1ffbc69e2cb500543c",
+      "url": "https://archive.debian.org/debian/pool/main/e/expat/libexpat1_2.0.1-7+squeeze1_armel.deb"
+    },
+    "libexpat1-dev": {
+      "filename": "libexpat1-dev_2.0.1-7+squeeze1_armel.deb",
+      "sha256": "ef2d29a4699eda9f2a51c672398fe34c8060b5353fc551093bcc126ac9341b9f",
+      "url": "https://archive.debian.org/debian/pool/main/e/expat/libexpat1-dev_2.0.1-7+squeeze1_armel.deb"
+    },
+    "libffi-dev": {
+      "filename": "libffi-dev_3.0.9-3_armel.deb",
+      "sha256": "8301d08e9c54ff0e04a93429523f7c4930610122bac34e2cb8310a156e16a819",
+      "url": "https://archive.debian.org/debian/pool/main/libf/libffi/libffi-dev_3.0.9-3_armel.deb"
+    },
+    "zlib1g": {
+      "filename": "zlib1g_1.2.3.4.dfsg-3_armel.deb",
+      "sha256": "90055bb7bf8299d8571e43a8b42433ec0736c20a0aac82de49a5204d819b9597",
+      "url": "https://archive.debian.org/debian/pool/main/z/zlib/zlib1g_1.2.3.4.dfsg-3_armel.deb"
+    },
+    "zlib1g-dev": {
+      "filename": "zlib1g-dev_1.2.3.4.dfsg-3_armel.deb",
+      "sha256": "a7ed01bc232dbdd06599fb1e70ce7541cd95c33729a0d88b326fd489f8a2e6cd",
+      "url": "https://archive.debian.org/debian/pool/main/z/zlib/zlib1g-dev_1.2.3.4.dfsg-3_armel.deb"
+    },
+    "wayland": {
+      "filename": "wayland-1.16.0.tar.xz",
+      "sha256": "4e72c2b56109ccfb6610d776e465f4ca0af2280c9c2f7d5cc23f0ed2548752f5",
+      "url": "https://wayland.freedesktop.org/releases/wayland-1.16.0.tar.xz"
+    },
+    "wayland-protocols": {
+      "filename": "wayland-protocols-1.17.tar.xz",
+      "sha256": "df1319cf9705643aea9fd16f9056f4e5b2471bd10c0cc3713d4a4cdc23d6812f",
+      "url": "https://wayland.freedesktop.org/releases/wayland-protocols-1.17.tar.xz"
+    },
+    "libdrm": {
+      "filename": "libdrm-2.4.97.tar.bz2",
+      "sha256": "77d0ccda3e10d6593398edb70b1566bfe1a23a39bd3da98ace2147692eadd123",
+      "url": "https://dri.freedesktop.org/libdrm/libdrm-2.4.97.tar.bz2"
+    },
+    "mesa": {
+      "filename": "mesa-18.3.6.tar.xz",
+      "sha256": "aaf17638dcf5a90b93b6389e152fdc9ef147768b09598f24d2c5cf482fcfc705",
+      "url": "https://archive.mesa3d.org/older-versions/18.x/mesa-18.3.6.tar.xz"
+    }
+  }
+}

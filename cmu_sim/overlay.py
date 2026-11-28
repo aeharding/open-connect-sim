@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Builds the runtime simulator initramfs overlay (Mesa Softpipe, input bridge, lean init, user mods)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Optional
+
+from .paths import SimPaths
+
+SIM_INIT_TEMPLATE = """#!/bin/sh
+BB=/bin/busybox
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/jci/bin:/jci/scripts
+export XDG_RUNTIME_DIR=/tmp
+export JCI_HMI_BUS=unix:path=/tmp/dbus_hmi_socket
+export JCI_SERVICE_BUS=unix:path=/tmp/dbus_service_socket
+
+$BB mount -t proc proc /proc
+$BB mount -t sysfs sysfs /sys
+$BB mount -t devtmpfs devtmpfs /dev
+$BB mkdir -p /dev/pts /dev/input
+$BB mount -t devpts devpts /dev/pts
+$BB mount -t tmpfs -o size=96m,nosuid,nodev tmpfs /tmp
+$BB mkdir -p /tmp/var/run/dbus /tmp/var/lib/dbus /tmp/var/log/running_log /tmp/mnt/data /tmp/mnt/data_persist /tmp/redirlogs /tmp/dbus
+$BB mkfifo -m 600 /tmp/redirlogs/stdout /tmp/redirlogs/stderr 2>/dev/null || true
+$BB chmod 1777 /tmp
+
+echo "CMU_SIM_BOOT stage=mounts_done"
+if [ -f /proc/deferred_init ]; then
+    printf '1' >> /proc/deferred_init 2>/dev/null || true
+    echo "CMU_SIM_BOOT stage=deferred_init_done temp=$(cat /sys/devices/virtual/thermal/thermal_zone0/temp 2>/dev/null) trip0=$(cat /sys/devices/virtual/thermal/thermal_zone0/trip_point_0_temp 2>/dev/null)"
+fi
+/sbin/ifup lo >/dev/null 2>&1 || true
+
+for m in \\
+  /lib/modules/3.0.35/kernel/jci/com.jci.cpp.drivers.Log.ko \\
+  /lib/modules/3.0.35/kernel/jci/com.jci.cpp.drivers.GpioChip.ko \\
+  /lib/modules/3.0.35/kernel/jci/com_jci.ko \\
+  /lib/modules/3.0.35/kernel/jci/com_jci_cpp_nvram.ko \\
+  /lib/modules/3.0.35/kernel/drivers/input/evdev.ko \\
+  /lib/modules/3.0.35/kernel/drivers/input/misc/uinput.ko \\
+  /lib/modules/3.0.35/kernel/drivers/spi/spidev.ko \\
+  /lib/modules/3.0.35/kernel/drivers/misc/cmu_io.ko \\
+  /lib/modules/3.0.35/kernel/drivers/mxc/gpu-viv/galcore.ko; do
+    $BB insmod "$m" 2>/dev/null || echo "CMU_SIM_MOD_WARN $m"
+done
+echo "CMU_SIM_BOOT stage=modules_done"
+
+/opt/cmu-lab-gl/bin/cmu-input-bridge /dev/ttymxc2 >/tmp/input-bridge.log 2>&1 &
+i=0
+while [ ! -f /tmp/cmu-input-ready ] && [ $i -lt 30 ]; do
+    $BB usleep 100000
+    i=$((i + 1))
+done
+echo "CMU_SIM_BOOT stage=input_ready $(cat /tmp/cmu-input-ready 2>/dev/null)"
+
+/usr/bin/dbus start >/dev/null 2>&1
+. /etc/profile >/dev/null 2>&1 || true
+export LD_LIBRARY_PATH="/jci/lib:/usr/lib:/lib"
+export JCI_HMI_BUS=unix:path=/tmp/dbus_hmi_socket
+export JCI_SERVICE_BUS=unix:path=/tmp/dbus_service_socket
+export XDG_RUNTIME_DIR=/tmp
+export WAYLAND_IVI_SURFACE_ID=2
+echo "CMU_SIM_BOOT stage=dbus_done"
+
+/usr/bin/wayland-viv-compositor >/tmp/compositor.log 2>&1 &
+i=0
+while [ ! -S /tmp/wayland-0 ] && [ $i -lt 100 ]; do
+    $BB usleep 100000
+    i=$((i + 1))
+done
+echo "CMU_SIM_BOOT stage=wayland_ready polls=$i"
+
+/jci/scripts/jci-log.sh start >/dev/null 2>&1 &
+/jci/lvds/lvds_service >/tmp/lvds.log 2>&1 &
+/jci/vim/vim_app >/tmp/vim.log 2>&1 &
+nice -n 19 /jci/jci -b=libjci.so -c=com.jci.cpp.common.logging.Logger --args --config=/config/com/jci/cpp/common/logging/Logger.xml &
+LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-mmui-nowatchdog.so /jci/sm/sm -f /jci/sm/sm.conf -e /tmp/smevents.txt &
+echo "CMU_SIM_BOOT stage=sm_launched"
+
+while true; do
+    $BB sleep 60
+done
+"""
+
+OPERA_WRAPPER_TEMPLATE = """#!/bin/sh
+unset LD_PRELOAD
+export LD_LIBRARY_PATH="/opt/cmu-lab-gl/lib:/jci/lib:/usr/lib:/lib"
+export EGL_PLATFORM=wayland
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=softpipe
+export LIBGL_DRIVERS_PATH="/opt/cmu-lab-gl/lib/dri"
+export XDG_RUNTIME_DIR="/tmp"
+export WAYLAND_DISPLAY="wayland-0"
+export FREETYPE_FONT_SET=YES
+export OPERA_DIR="/jci/opera/opera_dir"
+export OPERA_HOME="/jci/opera/opera_home/"
+export OPERA_FONTS="/jci/fonts"
+cd /jci/opera
+echo "CMU_LAB_OPERA_LAUNCH pid=$$ args=$*" > /dev/console 2>/dev/null || true
+(
+  i=0
+  while [ $i -lt 90 ]; do
+    sleep 4
+    LD_LIBRARY_PATH=/usr/lib:/lib /usr/bin/ivi-shell -a JCI_OPERA_PRIMARY:255 -f JCI_OPERA_PRIMARY >/dev/null 2>&1 || true
+    i=$((i + 1))
+  done
+) &
+exec /jci/opera/opera "$@" --noHWAccel --noWatchdogs >> /dev/console 2>&1
+"""
+
+
+def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 10) -> str:
+    """Transform stock sm.conf into a fast 20-service HMI boot graph with Opera readiness gating."""
+    root = ET.fromstring(oem_sm_xml)
+    sm_srv = root.find("sm_server")
+    if sm_srv is not None:
+        sm_srv.set("watchdog_enable", "false")
+    svcs_el = root.find("services")
+    if svcs_el is None:
+        raise ValueError("sm.conf missing <services> element")
+    svcs_el.set("ping_timeout", "120000")
+    svcs_el.set("start_timeout", "240000")
+    svcs_el.set("reset_board", "no")
+
+    ET.SubElement(
+        svcs_el,
+        "service",
+        {
+            "type": "process",
+            "name": "opera_ready_gate",
+            "path": "/opt/cmu-lab-gl/bin/cmu-wait-opera",
+            "ready_flag": "/tmp/opera_ready_flag",
+            "autorun": "yes",
+            "reset_board": "no",
+            "retry_count": "0",
+            "exit_allowed": "yes",
+            "started_after_exit_allowed": "yes",
+            "args": f"120 /tmp/opera_ready_flag {int(opera_settle_sec)}",
+        },
+    )
+
+    svc_map: dict[str, tuple[ET.Element, list[str]]] = {}
+    for s in svcs_el.findall("service"):
+        name = s.attrib["name"]
+        deps = [
+            d.attrib["value"]
+            for d in s.findall("dependency")
+            if d.attrib.get("type") == "service"
+        ]
+        svc_map[name] = (s, deps)
+
+    if "Opera" in svc_map:
+        opera_el = svc_map["Opera"][0]
+        for dep in list(opera_el.findall("dependency")):
+            opera_el.remove(dep)
+        svc_map["Opera"] = (opera_el, [])
+
+    if "jciBLMSettings" in svc_map:
+        blm_el = svc_map["jciBLMSettings"][0]
+        for dep in list(blm_el.findall("dependency")):
+            if dep.attrib.get("value") in ("audio_config", "dsp_config"):
+                blm_el.remove(dep)
+        svc_map["jciBLMSettings"] = (
+            blm_el,
+            [d.attrib["value"] for d in blm_el.findall("dependency") if d.attrib.get("type") == "service"],
+        )
+
+    if "jciMMUI" in svc_map:
+        mmui_el = svc_map["jciMMUI"][0]
+        for dep in list(mmui_el.findall("dependency")):
+            if dep.attrib.get("value") in ("jciRadio", "jciauxin", "jciCD", "jciBUCPSA"):
+                mmui_el.remove(dep)
+        ET.SubElement(mmui_el, "dependency", {"type": "service", "value": "opera_ready_gate"})
+        svc_map["jciMMUI"] = (
+            mmui_el,
+            [d.attrib["value"] for d in mmui_el.findall("dependency") if d.attrib.get("type") == "service"],
+        )
+
+    keep = {"dbus_hmi", "dbus_service", "lvds_service", "vim_app", "tranlogo", "opera_ready_gate"}
+    stack = ["Opera", "jciMMUI", "system_mazda_my14", "jciNativegui", "jciAppsdk", "jciDbapi", "jciBLMTIME"]
+    while stack:
+        n = stack.pop()
+        if n in keep or n not in svc_map:
+            continue
+        keep.add(n)
+        for d in svc_map[n][1]:
+            stack.append(d)
+
+    for name, (el, _) in svc_map.items():
+        el.set("reset_board", "no")
+        el.set("affinity_mask", "0x03")
+        if name == "Opera":
+            el.set("path", "/opt/cmu-lab-gl/bin/opera-lab-wrapper.sh")
+        elif name == "jciMMUI":
+            el.set("retry_count", "5")
+        elif name == "tranlogo":
+            el.set("path", "/bin/true")
+            el.set("args", "")
+            el.set("autorun", "no")
+            continue
+        if name not in keep:
+            el.set("autorun", "no")
+
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+
+
+def patch_compositor_conf(oem_conf: str) -> str:
+    """Enable initial visibility and attach simulator uinput touch + keyboard devices."""
+    out = oem_conf.replace("initial-visibility = hide", "initial-visibility = show", 1)
+    out = out.replace(
+        "input = /dev/input/filtered-keyboard0, /dev/input/filtered-mouse0, /dev/input/filtered-touchscreen0",
+        "input = /dev/input/sim-kbd0, /dev/input/sim-touch0, /dev/input/filtered-keyboard0, /dev/input/filtered-mouse0, /dev/input/filtered-touchscreen0",
+        1,
+    )
+    return out
+
+
+def assemble_run_initrd(
+    paths: SimPaths,
+    run_dir: Path,
+    *,
+    mod_dir: Optional[Path] = None,
+    opera_settle_sec: int = 10,
+) -> Path:
+    """Build run_dir/initramfs.cpio by concatenating base cpio + runtime overlay (+ optional mod_dir)."""
+    if not paths.base_cpio.is_file():
+        raise FileNotFoundError(
+            f"Imported firmware cache not found at {paths.base_cpio}. "
+            "Run `cmu-sim import --rootfs <dir> --kernel <zImage>` first."
+        )
+    mesa_lib = paths.mesa_stage / "lib"
+    mesa_bin = paths.mesa_stage / "bin"
+    if not (mesa_lib / "dri/swrast_dri.so").is_file():
+        raise FileNotFoundError(
+            f"Mesa Softpipe libs not found in {mesa_lib}. Run `cmu-sim build-mesa` first."
+        )
+
+    ov = run_dir / "overlay"
+    if ov.exists():
+        shutil.rmtree(ov)
+    for rel in (
+        "opt/cmu-lab-gl/lib/dri",
+        "opt/cmu-lab-gl/bin",
+        "etc/wayland",
+        "jci/sm",
+    ):
+        (ov / rel).mkdir(parents=True, exist_ok=True)
+
+    dst_lib = ov / "opt/cmu-lab-gl/lib"
+    for entry in mesa_lib.iterdir():
+        if ".so" not in entry.name:
+            continue
+        dst = dst_lib / entry.name
+        if entry.is_symlink():
+            os.symlink(os.readlink(entry), dst)
+        elif entry.is_file():
+            shutil.copy2(entry, dst)
+    shutil.copy2(mesa_lib / "dri/swrast_dri.so", dst_lib / "dri/swrast_dri.so")
+
+    for helper in ("cmu-input-bridge", "cmu-wait-opera"):
+        src = mesa_bin / helper
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing guest helper binary: {src}")
+        dst = ov / "opt/cmu-lab-gl/bin" / helper
+        shutil.copy2(src, dst)
+        dst.chmod(0o755)
+
+    sim_init = ov / "cmu-sim-init"
+    sim_init.write_text(SIM_INIT_TEMPLATE)
+    sim_init.chmod(0o755)
+
+    wrapper = ov / "opt/cmu-lab-gl/bin/opera-lab-wrapper.sh"
+    wrapper.write_text(OPERA_WRAPPER_TEMPLATE)
+    wrapper.chmod(0o755)
+
+    (ov / "etc/wayland/compositor.conf").write_text(
+        patch_compositor_conf(paths.compositor_conf.read_text())
+    )
+    (ov / "jci/sm/sm.conf").write_text(
+        build_lean_sm_conf(paths.sm_conf.read_text(), opera_settle_sec=opera_settle_sec)
+    )
+
+    if mod_dir is not None:
+        if not mod_dir.is_dir():
+            raise FileNotFoundError(f"--mod-dir not found: {mod_dir}")
+        subprocess.check_call(["cp", "-a", f"{mod_dir}/.", str(ov)])
+
+    overlay_cpio = run_dir / "overlay.cpio"
+    with overlay_cpio.open("wb") as out_f:
+        subprocess.check_call(
+            "find . -mindepth 1 | sed 's|^\\./||' | cpio -o -H newc --quiet",
+            shell=True,
+            cwd=ov,
+            stdout=out_f,
+        )
+
+    initrd_out = run_dir / "initramfs.cpio"
+    with initrd_out.open("wb") as out_f:
+        for part in (paths.base_cpio, overlay_cpio):
+            with part.open("rb") as in_f:
+                shutil.copyfileobj(in_f, out_f, 4 * 1024 * 1024)
+    return initrd_out

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-connect-sim"
+version = "0.1.0"
+description = "Bring-your-own-firmware Mazda Connect CMU simulator for interactive UI and open-connect integration testing"
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+cmu-sim = "cmu_sim.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cmu_sim*"]

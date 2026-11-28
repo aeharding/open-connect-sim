@@ -1,0 +1,32 @@
+{
+  "format": "open-connect-sim-qemu-sources-v1",
+  "qemu_commit": "8f1406ba3307a10c58be24a8ff00ab6a5d3b6169",
+  "qemu_license": "GPL-2.0-only / GPL-2.0-or-later",
+  "sources": {
+    "qemu": {
+      "filename": "qemu.tar.gz",
+      "sha256": "4538894aa7cd942efa27e7653d9080339251a8ef6d2eb6e02f1dc752afe4af4f",
+      "url": "https://codeload.github.com/ktock/qemu-wasm/tar.gz/8f1406ba3307a10c58be24a8ff00ab6a5d3b6169"
+    },
+    "dtc": {
+      "filename": "dtc.tar.gz",
+      "sha256": "e115f987eec23a1ba25150a46ced1675de3716072d3b4905afb3a9cda0f007c7",
+      "url": "https://codeload.github.com/qemu/dtc/tar.gz/b6910bec11614980a21e46fbccc35934b671bd81"
+    },
+    "keycodemapdb": {
+      "filename": "keycodemapdb.tar.gz",
+      "sha256": "d014b53382dbb17b8196ad12f50de7f20d0ef1b9f7d54b0be51a6cbb14209195",
+      "url": "https://codeload.github.com/qemu/keycodemapdb/tar.gz/f5772a62ec52591ff6870b7e8ef32482371f22c6"
+    },
+    "softfloat": {
+      "filename": "berkeley-softfloat-3.tar.gz",
+      "sha256": "faae889814ea6a292f7ca03d9b36e6c7e95bab2a64777804883cc822b8d48757",
+      "url": "https://codeload.github.com/qemu/berkeley-softfloat-3/tar.gz/b64af41c3276f97f0e181920400ee056b9c88037"
+    },
+    "testfloat": {
+      "filename": "berkeley-testfloat-3.tar.gz",
+      "sha256": "e7a09d51dc7e96cb8422c919c85fc3833d4f788567638c9162ef5cd7db59b1df",
+      "url": "https://codeload.github.com/qemu/berkeley-testfloat-3/tar.gz/e7af9751d9f9fd3b47911f51a5cfd08af256a9ab"
+    }
+  }
+}

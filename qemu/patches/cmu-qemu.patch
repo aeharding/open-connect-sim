@@ -1,0 +1,1049 @@
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1289,8 +1289,85 @@
+ 
+ static void io_failed(CPUState *cpu, CPUTLBEntryFull *full, vaddr addr,
+                       unsigned size, MMUAccessType access_type, int mmu_idx,
+-                      MemTxResult response, uintptr_t retaddr)
+-{
++                      MemTxResult response, uintptr_t retaddr, uint64_t io_value)
++{
++    /* Research diagnostics only; retain all original exception behavior.
++     * The PC is approximate: deliberately do not restore translated state. */
++    static unsigned cmu_failed_tx_count;
++    static unsigned cmu_gpu_failed_tx_count;
++    static unsigned cmu_vg_failed_tx_count;
++    hwaddr pa = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
++    /* Closed APBH DMA resource [0x00110000, 0x00112000), independently
++     * established from the exact kernel resource/reset caller. */
++    if (qemu_loglevel_mask(LOG_GUEST_ERROR) &&
++        pa >= 0x00110000 && pa < 0x00112000 &&
++        qatomic_read(&cmu_failed_tx_count) < 32) {
++        unsigned n = qatomic_fetch_inc(&cmu_failed_tx_count);
++        if (n < 32) {
++            vaddr pc = cpu->cc->get_pc ? cpu->cc->get_pc(cpu) : 0;
++            qemu_log_mask(LOG_GUEST_ERROR,
++                "CMU_PROBE_FAILED_TX cpu=%d paddr=0x%" HWADDR_PRIx
++                " vaddr=0x%" VADDR_PRIx " size=%u access=%d response=%u"
++                " bus_value=0x%" PRIx64 " approx_guest_pc=0x%" VADDR_PRIx
++                " host_retaddr=0x%" PRIxPTR "\n",
++                cpu->cpu_index, pa, addr, size, access_type, response,
++                io_value & (UINT64_MAX >> ((8 - size) * 8)), pc,
++                retaddr);
++            if (n == 31) {
++                qemu_log_mask(LOG_GUEST_ERROR,
++                    "CMU_PROBE_FAILED_TX capped at 32 records\n");
++            }
++        }
++    }
++    /* Separate GPU 3D/2D observation quota; never supplies MMIO state. */
++    if (qemu_loglevel_mask(LOG_GUEST_ERROR) &&
++        pa >= 0x00130000 && pa < 0x00138000 &&
++        qatomic_read(&cmu_gpu_failed_tx_count) < 64) {
++        unsigned n = qatomic_fetch_inc(&cmu_gpu_failed_tx_count);
++        if (n < 64) {
++            vaddr pc = cpu->cc->get_pc ? cpu->cc->get_pc(cpu) : 0;
++            qemu_log_mask(LOG_GUEST_ERROR,
++                "CMU_GPU_FAILED_TX cpu=%d paddr=0x%" HWADDR_PRIx
++                " vaddr=0x%" VADDR_PRIx " size=%u access=%d response=%u"
++                " bus_value=0x%" PRIx64 " approx_guest_pc=0x%" VADDR_PRIx
++                " host_retaddr=0x%" PRIxPTR "\n",
++                cpu->cpu_index, pa, addr, size, access_type, response,
++                io_value & (UINT64_MAX >> ((8 - size) * 8)), pc,
++                retaddr);
++            if (n == 63) {
++                qemu_log_mask(LOG_GUEST_ERROR,
++                    "CMU_GPU_FAILED_TX quota reached (64 records); "
++                    "further matching events, if any, are omitted\n");
++            }
++        }
++    }
++    /* Separate VG failure-only quota; reservations saturate across CPUs.
++     * This reports no VG response, completion, identity or readiness. */
++    if (qemu_loglevel_mask(LOG_GUEST_ERROR) &&
++        pa >= 0x02204000 && pa < 0x02208000) {
++        unsigned n = qatomic_read(&cmu_vg_failed_tx_count);
++        while (n < 32) {
++            unsigned seen = qatomic_cmpxchg(&cmu_vg_failed_tx_count, n, n + 1);
++            if (seen != n) {
++                n = seen;
++                continue;
++            }
++            vaddr pc = cpu->cc->get_pc ? cpu->cc->get_pc(cpu) : 0;
++            qemu_log_mask(LOG_GUEST_ERROR,
++                "CMU_VG_FAILED_TX cpu=%d paddr=0x%" HWADDR_PRIx
++                " vaddr=0x%" VADDR_PRIx " size=%u access=%d response=%u"
++                " bus_value=0x%" PRIx64 " approx_guest_pc=0x%" VADDR_PRIx
++                " host_retaddr=0x%" PRIxPTR "\n",
++                cpu->cpu_index, pa, addr, size, access_type, response,
++                io_value & (UINT64_MAX >> ((8 - size) * 8)), pc, retaddr);
++            if (n == 31) {
++                qemu_log_mask(LOG_GUEST_ERROR,
++                    "CMU_VG_FAILED_TX quota reserved (32 record slots); "
++                    "further matching events, if any, are omitted\n");
++            }
++            break;
++        }
++    }
+     if (!cpu->ignore_memory_transaction_failures
+         && cpu->cc->tcg_ops->do_transaction_failed) {
+         hwaddr physaddr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
+@@ -1954,7 +2031,7 @@
+         r = memory_region_dispatch_read(mr, mr_offset, &val,
+                                         this_mop, full->attrs);
+         if (unlikely(r != MEMTX_OK)) {
+-            io_failed(cpu, full, addr, this_size, type, mmu_idx, r, ra);
++            io_failed(cpu, full, addr, this_size, type, mmu_idx, r, ra, val);
+         }
+         if (this_size == 8) {
+             return val;
+@@ -2472,7 +2549,7 @@
+                                          this_mop, full->attrs);
+         if (unlikely(r != MEMTX_OK)) {
+             io_failed(cpu, full, addr, this_size, MMU_DATA_STORE,
+-                      mmu_idx, r, ra);
++                      mmu_idx, r, ra, val_le);
+         }
+         if (this_size == 8) {
+             return 0;
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -213,6 +213,7 @@
+     depends on TCG && ARM
+     select FSL_IMX6
+     select SSI_M25P80
++    select USB_HUB # explicit empty internal hub in the selected CMU lab profile
+ 
+ config STELLARIS
+     bool
+--- a/hw/arm/sabrelite.c
++++ b/hw/arm/sabrelite.c
+@@ -17,6 +17,8 @@
+ #include "hw/arm/machines-qom.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "hw/i2c/i2c.h"
+ #include "qemu/error-report.h"
+ #include "system/qtest.h"
+ 
+@@ -56,6 +58,22 @@
+     /* Ethernet PHY address is 6 */
+     object_property_set_int(OBJECT(s), "fec-phy-num", 6, &error_fatal);
+ 
++    /* Fixed related-SoC UI test identity, set before CCM/SoC realization.
++     * Default CCM identity and every ordinary CMU machine stay unchanged. */
++    if (object_dynamic_cast(OBJECT(machine),
++                            MACHINE_TYPE_NAME("cmu150-related-soc-ui-v1"))) {
++        qdev_prop_set_bit(DEVICE(&s->ccm), "cmu-related-soc-ui-v1", true);
++    }
++    /* Selected functional timer: retain the OEM PR24 clock readback. */
++    if (object_dynamic_cast(OBJECT(machine),
++                            MACHINE_TYPE_NAME("cmu150-functional-ui-gpt-clock-v1"))) {
++        qdev_prop_set_bit(DEVICE(&s->gpt), "cmu-pr24-compat-v1", true);
++    }
++    /* Fixed functional panel peer on UART0 only; all other profiles stay unchanged. */
++    if (object_dynamic_cast(OBJECT(machine),
++                            MACHINE_TYPE_NAME("cmu150-functional-ui-panel-v1"))) {
++        qdev_prop_set_bit(DEVICE(&s->uart[0]), "cmu-serial-panel-v1", true);
++    }
+     qdev_realize(DEVICE(s), NULL, &error_fatal);
+ 
+     memory_region_add_subregion(get_system_memory(), FSL_IMX6_MMDC_ADDR,
+@@ -80,7 +98,7 @@
+                 qemu_irq cs_line;
+                 DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
+ 
+-                flash_dev = qdev_new("sst25vf016b");
++                flash_dev = qdev_new(object_dynamic_cast(OBJECT(machine), MACHINE_TYPE_NAME("cmu150")) ? "s25sl064p" : "sst25vf016b");
+                 if (dinfo) {
+                     qdev_prop_set_drive_err(flash_dev, "drive",
+                                             blk_by_legacy_dinfo(dinfo),
+@@ -115,3 +133,6 @@
+ }
+ 
+ DEFINE_MACHINE_ARM("sabrelite", sabrelite_machine_init)
++
++/* Original shared CMU profile; included once, never separately compiled. */
++#include "cmu-board-ui-console-lab-v1.inc.c"
+--- a/hw/char/imx_serial.c
++++ b/hw/char/imx_serial.c
+@@ -26,6 +26,8 @@
+ #include "migration/vmstate.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "qapi/error.h"
+ #include "qemu/fifo32.h"
+ #include "trace.h"
+ 
+@@ -41,16 +43,76 @@
+         } \
+     } while (0)
+ 
++/* Selected functional peer: no external chardev RX/TX, no socket service.
++ * Delivery uses the original UART FIFO/aging/IRQ path, not guest-memory edits. */
++static void imx_update(IMXSerialState *s);
++static void cmu_panel_schedule(IMXSerialState *s);
++static void cmu_panel_timer(void *opaque);
++static void cmu_panel_witness(IMXSerialState *s, const char *event, bool negative)
++{
++    unsigned *count = negative ? &s->panel_negative_logs : &s->panel_positive_logs;
++    if (*count >= (negative ? 16u : 32u)) {
++        return;
++    }
++    ++*count;
++    error_report("CMU_SERIAL_PANEL %s epoch=%" PRIu64 " op=%u mode=%u brightness=%u"
++                 " accepted=%" PRIu64 " refused=%" PRIu64 " queued=%u"
++                 " rx_enqueued=%" PRIu64 " reason=%u",
++                 event, s->panel.epoch, s->panel.last_op, s->panel.mode,
++                 s->panel.brightness, s->panel.accepted, s->panel.refused,
++                 s->panel.queued, s->panel.returned, s->panel.last_result);
++}
++static bool cmu_panel_needed(void *opaque)
++{
++    IMXSerialState *s = opaque;
++    return s->cmu_serial_panel && s->panel_live;
++}
++
++static int cmu_panel_post_load(void *opaque, int version_id)
++{
++    IMXSerialState *s = opaque;
++    (void)version_id;
++    if (s->cmu_serial_panel && s->panel_live) {
++        cmu_panel_schedule(s);
++    }
++    return 0;
++}
++
++static const VMStateDescription vmstate_imx_serial_cmu_panel = {
++    .name = TYPE_IMX_SERIAL "/cmu-panel",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = cmu_panel_needed,
++    .post_load = cmu_panel_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(panel_last_time, IMXSerialState),
++        VMSTATE_BOOL(panel_clock_failed, IMXSerialState),
++        VMSTATE_TIMER(panel_timer, IMXSerialState),
++        VMSTATE_BUFFER_UNSAFE(panel, IMXSerialState, 1, sizeof(CmuSerialPanel)),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static int imx_serial_post_load(void *opaque, int version_id)
++{
++    IMXSerialState *s = opaque;
++    (void)version_id;
++    imx_update(s);
++    return 0;
++}
++
+ static const VMStateDescription vmstate_imx_serial = {
+     .name = TYPE_IMX_SERIAL,
+-    .version_id = 3,
+-    .minimum_version_id = 3,
++    .version_id = 4,
++    .minimum_version_id = 4,
++    .post_load = imx_serial_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_FIFO32(rx_fifo, IMXSerialState),
+         VMSTATE_TIMER(ageing_timer, IMXSerialState),
+         VMSTATE_UINT32(usr1, IMXSerialState),
+         VMSTATE_UINT32(usr2, IMXSerialState),
+         VMSTATE_UINT32(ucr1, IMXSerialState),
++        VMSTATE_UINT32(ucr2, IMXSerialState),
+         VMSTATE_UINT32(uts1, IMXSerialState),
+         VMSTATE_UINT32(onems, IMXSerialState),
+         VMSTATE_UINT32(ufcr, IMXSerialState),
+@@ -59,6 +121,10 @@
+         VMSTATE_UINT32(ucr3, IMXSerialState),
+         VMSTATE_UINT32(ucr4, IMXSerialState),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_imx_serial_cmu_panel,
++        NULL
+     },
+ };
+ 
+@@ -164,12 +230,20 @@
+ 
+     fifo32_reset(&s->rx_fifo);
+     timer_del(&s->ageing_timer);
++    if (s->cmu_serial_panel && s->panel_live) {
++        timer_del(&s->panel_timer);
++        cmu_panel_reset(&s->panel);
++        imx_update(s);
++    }
+ }
+ 
+ static void imx_serial_reset_at_boot(DeviceState *dev)
+ {
+     IMXSerialState *s = IMX_SERIAL(dev);
+ 
++    if (s->cmu_serial_panel && s->panel_closing) {
++        return;
++    }
+     imx_serial_reset(s);
+ 
+     /*
+@@ -191,6 +265,9 @@
+     uint8_t rxtl = s->ufcr & TL_MASK;
+     uint64_t value;
+ 
++    if (s->cmu_serial_panel && s->panel_closing) {
++        return 0;
++    }
+     switch (offset >> 2) {
+     case 0x0: /* URXD */
+         c = imx_serial_rx_fifo_pop(s);
+@@ -208,7 +285,11 @@
+             }
+             imx_update(s);
+             imx_serial_rx_fifo_ageing_timer_restart(s);
+-            qemu_chr_fe_accept_input(&s->chr);
++            if (s->cmu_serial_panel) {
++                cmu_panel_schedule(s);
++            } else {
++                qemu_chr_fe_accept_input(&s->chr);
++            }
+         }
+         value = c;
+         break;
+@@ -280,6 +361,9 @@
+     Chardev *chr = qemu_chr_fe_get_driver(&s->chr);
+     unsigned char ch;
+ 
++    if (s->cmu_serial_panel && s->panel_closing) {
++        return;
++    }
+     trace_imx_serial_write(chr ? chr->label : "NODEV", offset, value);
+ 
+     switch (offset >> 2) {
+@@ -288,7 +372,19 @@
+         if (s->ucr2 & UCR2_TXEN) {
+             /* XXX this blocks entire thread. Rewrite to use
+              * qemu_chr_fe_write and background I/O callbacks */
+-            qemu_chr_fe_write_all(&s->chr, &ch, 1);
++            if (s->cmu_serial_panel) {
++                if (s->panel_live && !s->panel_closing && !s->panel_clock_failed &&
++                    (s->ucr1 & UCR1_UARTEN)) {
++                    CmuPanelResult r = cmu_panel_tx(&s->panel, ch);
++                    if (r != CMU_PANEL_MORE) {
++                        cmu_panel_witness(s, r == CMU_PANEL_ACCEPTED ?
++                                          "accepted" : "refused",
++                                          r != CMU_PANEL_ACCEPTED);
++                    }
++                }
++            } else {
++                qemu_chr_fe_write_all(&s->chr, &ch, 1);
++            }
+             s->usr1 &= ~USR1_TRDY;
+             s->usr2 &= ~USR2_TXDC;
+             imx_update(s);
+@@ -318,7 +414,7 @@
+             value |= UCR2_SRST;
+         }
+         if (value & UCR2_RXEN) {
+-            if (!(s->ucr2 & UCR2_RXEN)) {
++            if (!(s->ucr2 & UCR2_RXEN) && !s->cmu_serial_panel) {
+                 qemu_chr_fe_accept_input(&s->chr);
+             }
+         }
+@@ -381,6 +477,9 @@
+         qemu_log_mask(LOG_GUEST_ERROR, "[%s]%s: Bad register at offset 0x%"
+                       HWADDR_PRIx "\n", TYPE_IMX_SERIAL, __func__, offset);
+     }
++    if (s->cmu_serial_panel) {
++        cmu_panel_schedule(s);
++    }
+ }
+ 
+ static int imx_can_receive(void *opaque)
+@@ -431,6 +530,72 @@
+     }
+ }
+ 
++
++static void cmu_panel_schedule(IMXSerialState *s)
++{
++    if (!s->cmu_serial_panel || !s->panel_live || s->panel_closing) {
++        return;
++    }
++    /* Reserve the final UART slot: the inherited push path marks its 32nd
++     * character as OVRRUN. Waiting here preserves bytes without faking errors. */
++    if (s->panel_clock_failed || !s->panel.queued ||
++        !(s->ucr1 & UCR1_UARTEN) || !(s->ucr2 & UCR2_RXEN) ||
++        fifo32_num_free(&s->rx_fifo) <= 1) {
++        timer_del(&s->panel_timer);
++        return;
++    }
++    if (!timer_pending(&s->panel_timer)) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        if (now < 0 || (uint64_t)now < s->panel_last_time ||
++            (uint64_t)now > (uint64_t)INT64_MAX - CMU_PANEL_BYTE_NS) {
++            s->panel_clock_failed = true;
++            cmu_panel_witness(s, "invalid-clock", true);
++            return;
++        }
++        s->panel_last_time = now;
++        timer_mod_ns(&s->panel_timer, now + CMU_PANEL_BYTE_NS);
++    }
++}
++
++static void cmu_panel_timer(void *opaque)
++{
++    IMXSerialState *s = opaque;
++    CmuPanelByte b;
++    if (!s->panel_live || s->panel_closing || s->panel_clock_failed ||
++        !(s->ucr1 & UCR1_UARTEN) || imx_can_receive(s) <= 1 ||
++        !cmu_panel_peek(&s->panel, &b)) {
++        return;
++    }
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (now < 0 || (uint64_t)now < s->panel_last_time) {
++        s->panel_clock_failed = true;
++        cmu_panel_witness(s, "invalid-clock", true);
++        return;
++    }
++    s->panel_last_time = now;
++    imx_receive(s, &b.value, 1);
++    if (!s->panel_live || s->panel_closing || !cmu_panel_consume(&s->panel, &b)) {
++        return;
++    }
++    if (!(s->panel.returned % CMU_PANEL_REPLY)) {
++        cmu_panel_witness(s, "reply-rx-enqueued", false);
++    }
++    cmu_panel_schedule(s);
++}
++
++static void cmu_panel_unrealize(DeviceState *dev)
++{
++    IMXSerialState *s = IMX_SERIAL(dev);
++    if (s->cmu_serial_panel && s->panel_live) {
++        s->panel_closing = true;
++        s->panel_live = false;
++        timer_del(&s->panel_timer);
++        timer_del(&s->ageing_timer);
++        cmu_panel_close(&s->panel);
++        fifo32_destroy(&s->rx_fifo);
++        qemu_set_irq(s->irq, 0);
++    }
++}
+ 
+ static const struct MemoryRegionOps imx_serial_ops = {
+     .read = imx_serial_read,
+@@ -442,14 +607,24 @@
+ {
+     IMXSerialState *s = IMX_SERIAL(dev);
+ 
++    if (s->cmu_serial_panel && (s->panel_live || s->panel_closing)) {
++        error_setg(errp, "Selected serial-panel realization is single-use");
++        return;
++    }
+     fifo32_create(&s->rx_fifo, FIFO_SIZE);
+     timer_init_ns(&s->ageing_timer, QEMU_CLOCK_VIRTUAL,
+                   imx_serial_rx_fifo_ageing_timer_int, s);
+ 
+     DPRINTF("char dev for uart: %p\n", qemu_chr_fe_get_driver(&s->chr));
+ 
+-    qemu_chr_fe_set_handlers(&s->chr, imx_can_receive, imx_receive,
+-                             imx_event, NULL, s, NULL, true);
++    if (s->cmu_serial_panel) {
++        cmu_panel_init(&s->panel);
++        timer_init_ns(&s->panel_timer, QEMU_CLOCK_VIRTUAL, cmu_panel_timer, s);
++        s->panel_live = true;
++    } else {
++        qemu_chr_fe_set_handlers(&s->chr, imx_can_receive, imx_receive,
++                                 imx_event, NULL, s, NULL, true);
++    }
+ }
+ 
+ static void imx_serial_init(Object *obj)
+@@ -465,6 +640,7 @@
+ 
+ static const Property imx_serial_properties[] = {
+     DEFINE_PROP_CHR("chardev", IMXSerialState, chr),
++    DEFINE_PROP_BOOL("cmu-serial-panel-v1", IMXSerialState, cmu_serial_panel, false),
+ };
+ 
+ static void imx_serial_class_init(ObjectClass *klass, const void *data)
+@@ -472,6 +648,7 @@
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
+     dc->realize = imx_serial_realize;
++    dc->unrealize = cmu_panel_unrealize;
+     dc->vmsd = &vmstate_imx_serial;
+     device_class_set_legacy_reset(dc, imx_serial_reset_at_boot);
+     set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -3,7 +3,7 @@
+ system_ss.add(when: 'CONFIG_ESCC', if_true: files('escc.c'))
+ system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_apbuart.c'))
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_uart.c'))
+-system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_serial.c'))
++system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_serial.c', 'cmu_serial_panel.c'))
+ system_ss.add(when: 'CONFIG_IP_OCTAL_232', if_true: files('ipoctal232.c'))
+ system_ss.add(when: 'CONFIG_ISA_BUS', if_true: files('parallel-isa.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugcon.c'))
+--- a/hw/dma/meson.build
++++ b/hw/dma/meson.build
+@@ -12,3 +12,15 @@
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_dma.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PDMA', if_true: files('sifive_pdma.c'))
+ system_ss.add(when: 'CONFIG_XLNX_CSU_DMA', if_true: files('xlnx_csu_dma.c'))
++
++# Original portable CMU controllers and shared read-only attachment helper.
++system_ss.add(files(
++  'cmu-apbh/apbh.c',
++  'cmu-apbh/apbh.qemu.c',
++  'cmu-apbh/nand.c',
++  'cmu-apbh/bch.c',
++  'cmu-apbh/gpmi.c',
++  'cmu-apbh/gpmi.qemu.c',
++  'cmu-apbh/profile.c',
++  'cmu-apbh/session.qemu.c',
++))
+--- a/hw/i2c/imx_i2c.c
++++ b/hw/i2c/imx_i2c.c
+@@ -60,6 +60,13 @@
+     return s->i2cr & I2CR_MSTA;
+ }
+ 
++/* IRQ is a level derived from pending status and both enable bits. */
++static void imx_i2c_update_irq(IMXI2CState *s)
++{
++    qemu_set_irq(s->irq, imx_i2c_is_enabled(s) &&
++                 imx_i2c_interrupt_is_enabled(s) && (s->i2sr & I2SR_IIF));
++}
++
+ static void imx_i2c_reset(DeviceState *dev)
+ {
+     IMXI2CState *s = IMX_I2C(dev);
+@@ -75,17 +82,15 @@
+     s->i2sr       = I2SR_RESET;
+     s->i2dr_read  = I2DR_RESET;
+     s->i2dr_write = I2DR_RESET;
++    imx_i2c_update_irq(s);
+ }
+ 
+ static inline void imx_i2c_raise_interrupt(IMXI2CState *s)
+ {
+     if (imx_i2c_is_enabled(s)) {
+         s->i2sr |= I2SR_IIF;
+-
+-        if (imx_i2c_interrupt_is_enabled(s)) {
+-            qemu_irq_raise(s->irq);
+-        }
+-    }
++    }
++    imx_i2c_update_irq(s);
+ }
+ 
+ static uint64_t imx_i2c_read(void *opaque, hwaddr offset,
+@@ -199,6 +204,7 @@
+                 }
+             }
+         }
++        imx_i2c_update_irq(s);
+         break;
+     case I2SR_ADDR:
+         /*
+@@ -207,7 +213,6 @@
+          */
+         if ((s->i2sr & I2SR_IIF) && !(value & I2SR_IIF)) {
+             s->i2sr &= ~I2SR_IIF;
+-            qemu_irq_lower(s->irq);
+         }
+ 
+         /*
+@@ -216,7 +221,7 @@
+         if ((s->i2sr & I2SR_IAL) && !(value & I2SR_IAL)) {
+             s->i2sr &= ~I2SR_IAL;
+         }
+-
++        imx_i2c_update_irq(s);
+         break;
+     case I2DR_ADDR:
+         /* if the device is not enabled, nothing to do */
+@@ -236,7 +241,6 @@
+                 } else {
+                     s->address = s->i2dr_write;
+                     s->i2sr &= ~I2SR_RXAK;
+-                    imx_i2c_raise_interrupt(s);
+                 }
+             } else { /* This is a normal data write */
+                 if (i2c_send(s->bus, s->i2dr_write)) {
+@@ -246,9 +250,10 @@
+                     i2c_end_transfer(s->bus);
+                 } else {
+                     s->i2sr &= ~I2SR_RXAK;
+-                    imx_i2c_raise_interrupt(s);
+                 }
+             }
++            /* ACK and NACK both complete the transmitted byte. */
++            imx_i2c_raise_interrupt(s);
+         } else {
+             qemu_log_mask(LOG_UNIMP, "[%s]%s: slave mode not implemented\n",
+                           TYPE_IMX_I2C, __func__);
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -18,4 +18,6 @@
+ i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
+ i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
+ i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
++# Original inert peer, instantiated only by cmu150-i2c-test.
++i2c_ss.add(when: 'CONFIG_IMX_I2C', if_true: files('cmu-i2c-test-peer.c'))
+ system_ss.add_all(when: 'CONFIG_I2C', if_true: i2c_ss)
+--- a/hw/misc/imx6_ccm.c
++++ b/hw/misc/imx6_ccm.c
+@@ -12,10 +12,13 @@
+ 
+ #include "qemu/osdep.h"
+ #include "hw/misc/imx6_ccm.h"
++#include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "trace.h"
++#include "cmu-tempmon/tempmon.qemu.inc.c"
++#include "cmu-caam/caam-clock.qemu.inc.c"
+ 
+ static const char *imx6_ccm_reg_name(uint32_t reg)
+ {
+@@ -231,6 +234,36 @@
+ 
+ #define CKIH_FREQ 24000000 /* 24MHz crystal input */
+ 
++static bool cmu_tempmon_needed(void *opaque)
++{
++    IMX6CCMState *s = opaque;
++    return s->tempmon_enabled;
++}
++
++static int cmu_tempmon_post_load(void *opaque, int version_id)
++{
++    IMX6CCMState *s = opaque;
++    (void)version_id;
++    if (s->tempmon_enabled) {
++        cmu_tempmon_schedule(s);
++    }
++    cmu_caam_clock_sync(s);
++    return 0;
++}
++
++static const VMStateDescription vmstate_imx6_ccm_tempmon = {
++    .name = TYPE_IMX6_CCM "/cmu-tempmon",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = cmu_tempmon_needed,
++    .post_load = cmu_tempmon_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_TIMER_PTR(tempmon_timer, IMX6CCMState),
++        VMSTATE_BUFFER_UNSAFE(tempmon, IMX6CCMState, 1, sizeof(Tempmon)),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static const VMStateDescription vmstate_imx6_ccm = {
+     .name = TYPE_IMX6_CCM,
+     .version_id = 1,
+@@ -239,6 +272,10 @@
+         VMSTATE_UINT32_ARRAY(ccm, IMX6CCMState, CCM_MAX),
+         VMSTATE_UINT32_ARRAY(analog, IMX6CCMState, CCM_ANALOG_MAX),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_imx6_ccm_tempmon,
++        NULL
+     },
+ };
+ 
+@@ -450,7 +487,9 @@
+     s->analog[USB_ANALOG_USB2_VBUS_DETECT] = 0x00000004;
+     s->analog[USB_ANALOG_USB2_CHRG_DETECT] = 0x00000000;
+     s->analog[USB_ANALOG_USB2_MISC] = 0x00000002;
+-    s->analog[USB_ANALOG_DIGPROG] = 0x00630000;
++    /* Declared virtual revision 1.0 for the isolated related-SoC profile.
++     * This configuration property survives reset; no runtime identity patch. */
++    s->analog[USB_ANALOG_DIGPROG] = s->cmu_related_soc_ui ? 0x00610000 : 0x00630000;
+ 
+     /* all PLLs need to be locked */
+     s->analog[CCM_ANALOG_PLL_ARM]   |= CCM_ANALOG_PLL_LOCK;
+@@ -461,6 +500,8 @@
+     s->analog[CCM_ANALOG_PLL_VIDEO] |= CCM_ANALOG_PLL_LOCK;
+     s->analog[CCM_ANALOG_PLL_MLB]   |= CCM_ANALOG_PLL_LOCK;
+     s->analog[CCM_ANALOG_PLL_ENET]  |= CCM_ANALOG_PLL_LOCK;
++    cmu_tempmon_reset(s);
++    cmu_caam_clock_sync(s);
+ }
+ 
+ static uint64_t imx6_ccm_read(void *opaque, hwaddr offset, unsigned size)
+@@ -489,6 +530,7 @@
+      * cannot be written to.
+      */
+     s->ccm[index] = (uint32_t)value;
++    if (index == CCM_CCGR0) { cmu_caam_clock_sync(s); }
+ }
+ 
+ static uint64_t imx6_analog_read(void *opaque, hwaddr offset, unsigned size)
+@@ -496,6 +538,10 @@
+     uint32_t value;
+     uint32_t index = offset >> 2;
+     IMX6CCMState *s = (IMX6CCMState *)opaque;
++
++    if (cmu_tempmon_read(s, offset, &value)) {
++        return value;
++    }
+ 
+     switch (index) {
+     case CCM_ANALOG_PLL_ARM_SET:
+@@ -590,6 +636,11 @@
+     IMX6CCMState *s = (IMX6CCMState *)opaque;
+ 
+     trace_imx6_analog_write(imx6_analog_reg_name(index), (uint32_t)value);
++
++    if (cmu_tempmon_write(s, offset, value)) {
++        return;
++    }
++    value = cmu_tempmon_misc_write(s, offset, value);
+ 
+     switch (index) {
+     case CCM_ANALOG_PLL_ARM_SET:
+@@ -678,6 +729,7 @@
+         s->analog[index] = value;
+         break;
+     }
++    cmu_tempmon_other_write(s);
+ }
+ 
+ static const struct MemoryRegionOps imx6_ccm_ops = {
+@@ -741,6 +793,11 @@
+     sysbus_init_mmio(sd, &s->container);
+ }
+ 
++static const Property imx6_ccm_properties[] = {
++    DEFINE_PROP_BOOL("cmu-related-soc-ui-v1", IMX6CCMState,
++                     cmu_related_soc_ui, false),
++};
++
+ static void imx6_ccm_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -748,7 +805,9 @@
+ 
+     device_class_set_legacy_reset(dc, imx6_ccm_reset);
+     dc->vmsd = &vmstate_imx6_ccm;
++    dc->unrealize = cmu_peripherals_unrealize;
+     dc->desc = "i.MX6 Clock Control Module";
++    device_class_set_props(dc, imx6_ccm_properties);
+ 
+     ccm->get_clock_frequency = imx6_ccm_get_clock_frequency;
+ }
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -4,7 +4,7 @@
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
+-system_ss.add(when: 'CONFIG_UNIMP', if_true: files('unimp.c'))
++system_ss.add(files('unimp.c')) # closed SABRE Lite dependency
+ system_ss.add(when: 'CONFIG_EMPTY_SLOT', if_true: files('empty_slot.c'))
+ system_ss.add(when: 'CONFIG_LED', if_true: files('led.c'))
+ system_ss.add(when: 'CONFIG_PVPANIC_COMMON', if_true: files('pvpanic.c'))
+@@ -164,3 +164,26 @@
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++
++# Portable temperature core; CMU enables its QEMU adapter explicitly.
++system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-tempmon/tempmon.c'))
++
++# Explicit control-only CAAM; no DMA or crypto/RNG job engine.
++system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-caam/caam.c', 'cmu-caam/caam.qemu.c'))
++
++# Sparse Vivante reset control with explicit board-owned virtual inputs.
++system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-vivante-control-v10/vivante_control.c', 'cmu-vivante-control-v10/vivante_control.qemu.c'))
++
++# Functional virtual queue/event engine; selected machine only.
++system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-vivante-control-v10/vivante_packet.c', 'cmu-vivante-control-v10/vivante_queue.c', 'cmu-vivante-control-v10/vivante_queue.qemu.c'))
++
++# Functional framebuffer compatibility; selected machine only.
++system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-functional-fb-v1/functional_fb.c', 'cmu-functional-fb-v1/functional_fb.qemu.c', 'cmu-functional-fb-v1/ipu_cpmem.c'))
++
++# Limited internal VIP startup lab peer; selected machine only, no vehicle data.
++system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-vip-startup-cadence-v5/vip_transport.c', 'cmu-vip-startup-cadence-v5/vip_startup.c'))
++# Adapter includes target ARM CPU/SoC types.
++specific_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-vip-startup-cadence-v5/vip_startup.qemu.c'))
++
++# Optional completed-frame console sink; only instantiated by selected profile.
++system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-functional-fb-v1/functional_fb_console.qemu.c'))
+--- a/hw/timer/imx_gpt.c
++++ b/hw/timer/imx_gpt.c
+@@ -14,6 +14,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
+ #include "hw/timer/imx_gpt.h"
+ #include "migration/vmstate.h"
+ #include "qemu/module.h"
+@@ -142,8 +143,22 @@
+ {
+     uint32_t clksrc = extract32(s->cr, GPT_CR_CLKSRC_SHIFT, 3);
+ 
+-    s->freq = imx_ccm_get_clock_frequency(s->ccm,
++    if (s->cmu_pr24_compat) {
++        uint32_t divider = 1 + (s->pr & 0xfff);
++
++        /* Selected functional clock: fixed available 24 MHz reference.
++         * EN24M is retained readback only, not oscillator gating. PR24 is
++         * separate from the low prescaler; never divide CLK_HIGH_DIV twice. */
++        if (clksrc == 5) {
++            s->freq = 24000000u / (1 + extract32(s->pr, 12, 4)) / divider;
++        } else {
++            s->freq = imx_ccm_get_clock_frequency(s->ccm,
++                                                 s->clocks[clksrc]) / divider;
++        }
++    } else {
++        s->freq = imx_ccm_get_clock_frequency(s->ccm,
+                                           s->clocks[clksrc]) / (1 + s->pr);
++    }
+ 
+     trace_imx_gpt_set_freq(clksrc, s->freq);
+ 
+@@ -389,7 +404,7 @@
+     switch (offset >> 2) {
+     case 0:
+         oldreg = s->cr;
+-        s->cr = value & ~0x7c14;
++        s->cr = value & ~(s->cmu_pr24_compat ? 0x7814 : 0x7c14);
+         if (s->cr & GPT_CR_SWR) { /* force reset */
+             /* handle the reset */
+             imx_gpt_soft_reset(DEVICE(s));
+@@ -416,7 +431,7 @@
+         break;
+ 
+     case 1: /* Prescaler */
+-        s->pr = value & 0xfff;
++        s->pr = value & (s->cmu_pr24_compat ? 0xffff : 0xfff);
+         ptimer_transaction_begin(s->timer);
+         imx_gpt_set_freq(s);
+         ptimer_transaction_commit(s->timer);
+@@ -542,6 +557,17 @@
+     s->clocks = imx31_gpt_clocks;
+ }
+ 
++/* Default-off configuration, rejected by QOM after realization. Only the
++ * selected i.MX6 machine sets it; no global CCM or other-chip clock change. */
++static const Property imx6_gpt_properties[] = {
++    DEFINE_PROP_BOOL("cmu-pr24-compat-v1", IMXGPTState, cmu_pr24_compat, false),
++};
++
++static void imx6_gpt_class_init(ObjectClass *klass, const void *data)
++{
++    device_class_set_props(DEVICE_CLASS(klass), imx6_gpt_properties);
++}
++
+ static void imx6_gpt_init(Object *obj)
+ {
+     IMXGPTState *s = IMX_GPT(obj);
+@@ -588,6 +614,7 @@
+     .name = TYPE_IMX6_GPT,
+     .parent = TYPE_IMX25_GPT,
+     .instance_init = imx6_gpt_init,
++    .class_init = imx6_gpt_class_init,
+ };
+ 
+ static const TypeInfo imx6ul_gpt_info = {
+--- a/hw/usb/dev-hub.c
++++ b/hw/usb/dev-hub.c
+@@ -47,6 +47,7 @@
+     USBEndpoint *intr;
+     uint32_t num_ports;
+     bool port_power;
++    bool cmu_empty_hs; /* pre-realize, default false */
+     QEMUTimer *port_timer;
+     USBHubPort ports[MAX_PORTS];
+ };
+@@ -152,6 +153,9 @@
+     .full = &desc_device_hub,
+     .str  = desc_strings,
+ };
++
++/* Selected compatibility profile; normal FS descriptors remain above. */
++#include "cmu-empty-hub-v1/cmu-empty-hub-v1.inc.c"
+ 
+ static const uint8_t qemu_hub_hub_descriptor[] =
+ {
+@@ -355,6 +359,10 @@
+ 
+     trace_usb_hub_control(s->dev.addr, request, value, index, length);
+ 
++    if (s->cmu_empty_hs &&
++        !cmu_empty_hub_control_allowed(request, value, index)) {
++        goto fail;
++    }
+     ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
+     if (ret >= 0) {
+         return;
+@@ -572,7 +580,7 @@
+     USBHubState *s = (USBHubState *)dev;
+     int i;
+ 
+-    for (i = 0; i < s->num_ports; i++) {
++    for (i = 0; !s->cmu_empty_hs && i < s->num_ports; i++) {
+         usb_unregister_port(usb_bus_from_device(dev),
+                             &s->ports[i].port);
+     }
+@@ -600,6 +608,9 @@
+         return;
+     }
+ 
++    if (s->cmu_empty_hs && !cmu_empty_hub_admit(s, errp)) {
++        return;
++    }
+     if (dev->port->hubcount == 5) {
+         error_setg(errp, "usb hub chain too deep");
+         return;
+@@ -607,10 +618,16 @@
+ 
+     usb_desc_create_serial(dev);
+     usb_desc_init(dev);
++    if (s->cmu_empty_hs) {
++        /* usb_desc_init starts at FS; this profile is deliberately HS only. */
++        dev->speed = USB_SPEED_HIGH;
++        usb_desc_attach(dev);
++    }
+     s->port_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                  usb_hub_port_update_timer, s);
+     s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
+-    for (i = 0; i < s->num_ports; i++) {
++    /* Empty profile has status registers, never attachable child ports. */
++    for (i = 0; !s->cmu_empty_hs && i < s->num_ports; i++) {
+         port = &s->ports[i];
+         usb_register_port(usb_bus_from_device(dev),
+                           &port->port, s, i, &usb_hub_port_ops,
+@@ -668,6 +685,7 @@
+ static const Property usb_hub_properties[] = {
+     DEFINE_PROP_UINT32("ports", USBHubState, num_ports, 8),
+     DEFINE_PROP_BOOL("port-power", USBHubState, port_power, false),
++    DEFINE_PROP_BOOL("cmu-empty-hs-v1", USBHubState, cmu_empty_hs, false),
+ };
+ 
+ static void usb_hub_class_initfn(ObjectClass *klass, const void *data)
+--- a/include/hw/char/imx_serial.h
++++ b/include/hw/char/imx_serial.h
+@@ -22,6 +22,7 @@
+ #include "chardev/char-fe.h"
+ #include "qom/object.h"
+ #include "qemu/fifo32.h"
++#include "hw/char/cmu_serial_panel.h"
+ 
+ #define TYPE_IMX_SERIAL "imx.serial"
+ OBJECT_DECLARE_SIMPLE_TYPE(IMXSerialState, IMX_SERIAL)
+@@ -123,6 +124,13 @@
+ 
+     qemu_irq irq;
+     CharFrontend chr;
++
++    /* Optional immutable configuration. Runtime peer state is not migrated. */
++    bool cmu_serial_panel, panel_live, panel_closing, panel_clock_failed;
++    uint64_t panel_last_time;
++    unsigned panel_positive_logs, panel_negative_logs;
++    QEMUTimer panel_timer;
++    CmuSerialPanel panel;
+ };
+ 
+ #endif
+--- a/include/hw/misc/imx6_ccm.h
++++ b/include/hw/misc/imx6_ccm.h
+@@ -14,6 +14,8 @@
+ #include "hw/misc/imx_ccm.h"
+ #include "qemu/bitops.h"
+ #include "qom/object.h"
++#include "qemu/timer.h"
++#include "hw/misc/cmu-tempmon/tempmon.h"
+ 
+ #define CCM_CCR 0
+ #define CCM_CCDR 1
+@@ -193,6 +195,25 @@
+     uint32_t ccm[CCM_MAX];
+     uint32_t analog[CCM_ANALOG_MAX];
+ 
++    /* Immutable after realize; declaration, not detected hardware. */
++    bool cmu_related_soc_ui;
++
++    /* Enabled only by the selected CMU virtual-sensor board profile. */
++    Tempmon tempmon;
++    QEMUTimer *tempmon_timer;
++    qemu_irq tempmon_irq;
++    Error *tempmon_blocker;
++    bool tempmon_enabled;
++    DeviceState *cmu_caam; /* One strong clock-binding reference, no reverse link. */
++
+ };
+ 
++bool cmu_imx6_tempmon_enable(IMX6CCMState *s, uint16_t count,
++                             qemu_irq irq, Error **errp);
++
++void cmu_imx6_tempmon_disable(IMX6CCMState *s);
++
++bool cmu_imx6_caam_clock_enable(IMX6CCMState *s, DeviceState *dev, Error **errp);
++void cmu_imx6_caam_clock_disable(IMX6CCMState *s, DeviceState *expected);
++
+ #endif /* IMX6_CCM_H */
+--- a/include/hw/timer/imx_gpt.h
++++ b/include/hw/timer/imx_gpt.h
+@@ -113,6 +113,9 @@
+ 
+     uint32_t freq;
+ 
++    /* Immutable machine configuration; survives register reset. */
++    bool cmu_pr24_compat;
++
+     qemu_irq irq;
+ 
+     const IMXClk *clocks;
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -153,6 +153,19 @@
+     return true;
+ }
+ 
++static inline uint32_t cpreg_id_from_list(uint64_t kvmid)
++{
++    uint32_t regidx = kvm_to_cpreg_id(kvmid);
++    /* Under TCG, cpreg_to_kvm_id() preserves CP_REG_AA32_NS_MASK (bit 29)
++     * so Secure AArch32 banked CP15 registers (SCTLR_S, TTBR0_S, DACR_S, etc.)
++     * must keep NS=0 instead of being forced to NS=1. */
++    if (!kvm_enabled() && (kvmid & CP_REG_ARCH_MASK) != CP_REG_ARM64 &&
++        !(kvmid & CP_REG_AA32_NS_MASK)) {
++        regidx &= ~CP_REG_AA32_NS_MASK;
++    }
++    return regidx;
++}
++
+ bool write_cpustate_to_list(ARMCPU *cpu, bool kvm_sync)
+ {
+     /* Write the coprocessor state from cpu->env to the (index,value) list. */
+@@ -160,7 +173,7 @@
+     bool ok = true;
+ 
+     for (i = 0; i < cpu->cpreg_array_len; i++) {
+-        uint32_t regidx = kvm_to_cpreg_id(cpu->cpreg_indexes[i]);
++        uint32_t regidx = cpreg_id_from_list(cpu->cpreg_indexes[i]);
+         const ARMCPRegInfo *ri;
+         uint64_t newval;
+ 
+@@ -205,7 +218,7 @@
+     bool ok = true;
+ 
+     for (i = 0; i < cpu->cpreg_array_len; i++) {
+-        uint32_t regidx = kvm_to_cpreg_id(cpu->cpreg_indexes[i]);
++        uint32_t regidx = cpreg_id_from_list(cpu->cpreg_indexes[i]);
+         uint64_t v = cpu->cpreg_values[i];
+         const ARMCPRegInfo *ri;
+ 
