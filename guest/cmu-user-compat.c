@@ -442,6 +442,10 @@ int ioctl(int fd, unsigned long req, ...)
                 } else if (ev == EV_ABS && kind == FD_TOUCH) {
                     set_bit(b, sz, ABS_X);
                     set_bit(b, sz, ABS_Y);
+                    set_bit(b, sz, ABS_MT_SLOT);
+                    set_bit(b, sz, ABS_MT_POSITION_X);
+                    set_bit(b, sz, ABS_MT_POSITION_Y);
+                    set_bit(b, sz, ABS_MT_TRACKING_ID);
                 }
                 return (int)sz;
             }
@@ -596,7 +600,24 @@ int gcoSURF_GetFormat(void *surf, int *type, int *fmt)
     return 0;
 }
 
-int gcoSURF_QueryFormat(int fmt, void *info) { (void)fmt; (void)info; return 0; }
+int gcoSURF_QueryFormat(int fmt, void **info)
+{
+    /* Minimal Vivante gcsSURF_FORMAT_INFO (X8R8G8B8: 32bpp, opaque alpha for surface picking) */
+    static uint8_t fake_fmt_info[64];
+    static int inited = 0;
+    if (!inited) {
+        uint32_t cls = 0x1194u;
+        memset(fake_fmt_info, 0, sizeof(fake_fmt_info));
+        memcpy(fake_fmt_info + 4, &cls, 4);
+        fake_fmt_info[8] = 32;
+        fake_fmt_info[17] = 24;
+        fake_fmt_info[18] = 0x88; /* gcvCOMPONENT_DONTCARE | 8 -> opaque 0xFF000000 */
+        inited = 1;
+    }
+    (void)fmt;
+    if (info) *info = fake_fmt_info;
+    return 0;
+}
 int gcoSURF_GetColorType(void *surf, int *ct) { FakeGalSurf *s = (FakeGalSurf *)surf; if (ct) *ct = s ? s->color_type : 0; return 0; }
 int gcoSURF_SetColorType(void *surf, int ct) { FakeGalSurf *s = (FakeGalSurf *)surf; if (s) s->color_type = ct; return 0; }
 int gcoSURF_MapUserSurface(void *surf, unsigned align, void *mem, uint32_t phys) { (void)align;(void)phys; FakeGalSurf *s = (FakeGalSurf *)surf; if (s && mem) { s->mem = mem; s->owned = 0; } return 0; }

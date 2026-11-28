@@ -196,6 +196,11 @@ static void attach_dummy_wl_buffer(HglSurface *s)
     }
     unlink(tmpl);
     if (ftruncate(fd, (off_t)sz) == 0) {
+        void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mem != MAP_FAILED) {
+            memset(mem, 0xff, sz);
+            munmap(mem, sz);
+        }
         struct wl_shm_pool *pool = wl_shm_create_pool(s->dpy->wl_shm, fd, (int32_t)sz);
         if (pool) {
             s->dummy_buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
@@ -206,7 +211,7 @@ static void attach_dummy_wl_buffer(HglSurface *s)
     if (s->dummy_buf) {
         wl_buffer_add_listener(s->dummy_buf, &g_buf_listener, s);
         wl_surface_attach(s->win->surface, s->dummy_buf, 0, 0);
-        wl_surface_damage(s->win->surface, 0, 0, 1, 1);
+        wl_surface_damage(s->win->surface, 0, 0, w, h);
         wl_surface_commit(s->win->surface);
         wl_display_flush(s->dpy->wl_dpy);
         s->win->attached_width = w;

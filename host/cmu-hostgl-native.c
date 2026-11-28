@@ -389,6 +389,7 @@ static int g_kbd_srv = -1;
 static int g_touch_cli[MAX_IN_CLIENTS];
 static int g_kbd_cli[MAX_IN_CLIENTS];
 static int g_touch_down = 0;
+static int32_t g_touch_tid = 1;
 
 static void init_in_clients(void)
 {
@@ -434,13 +435,19 @@ static void inject_touch_down(int x, int y)
     x = clamp_int(x, 0, g_fb_w - 1);
     y = clamp_int(y, 0, g_fb_h - 1);
     g_touch_down = 1;
-    Arm32InputEvent evs[4] = {
+    int32_t tid = ++g_touch_tid;
+    if (tid > 60000) tid = g_touch_tid = 1;
+    Arm32InputEvent evs[8] = {
+        mk_ev(EV_ABS, ABS_MT_SLOT, 0),
+        mk_ev(EV_ABS, ABS_MT_TRACKING_ID, tid),
+        mk_ev(EV_ABS, ABS_MT_POSITION_X, x),
+        mk_ev(EV_ABS, ABS_MT_POSITION_Y, y),
         mk_ev(EV_ABS, ABS_X, x),
         mk_ev(EV_ABS, ABS_Y, y),
         mk_ev(EV_KEY, BTN_TOUCH, 1),
         mk_ev(EV_SYN, SYN_REPORT, 0),
     };
-    send_ev_array(g_touch_cli, evs, 4);
+    send_ev_array(g_touch_cli, evs, 8);
 }
 
 static void inject_touch_move(int x, int y)
@@ -448,23 +455,28 @@ static void inject_touch_move(int x, int y)
     if (!g_touch_down) return;
     x = clamp_int(x, 0, g_fb_w - 1);
     y = clamp_int(y, 0, g_fb_h - 1);
-    Arm32InputEvent evs[3] = {
+    Arm32InputEvent evs[6] = {
+        mk_ev(EV_ABS, ABS_MT_SLOT, 0),
+        mk_ev(EV_ABS, ABS_MT_POSITION_X, x),
+        mk_ev(EV_ABS, ABS_MT_POSITION_Y, y),
         mk_ev(EV_ABS, ABS_X, x),
         mk_ev(EV_ABS, ABS_Y, y),
         mk_ev(EV_SYN, SYN_REPORT, 0),
     };
-    send_ev_array(g_touch_cli, evs, 3);
+    send_ev_array(g_touch_cli, evs, 6);
 }
 
 static void inject_touch_up(void)
 {
     if (!g_touch_down) return;
     g_touch_down = 0;
-    Arm32InputEvent evs[2] = {
+    Arm32InputEvent evs[4] = {
+        mk_ev(EV_ABS, ABS_MT_SLOT, 0),
+        mk_ev(EV_ABS, ABS_MT_TRACKING_ID, -1),
         mk_ev(EV_KEY, BTN_TOUCH, 0),
         mk_ev(EV_SYN, SYN_REPORT, 0),
     };
-    send_ev_array(g_touch_cli, evs, 2);
+    send_ev_array(g_touch_cli, evs, 4);
 }
 
 static void inject_key(int keycode, int pressed)
@@ -1624,10 +1636,8 @@ static int load_gl_procs(GetProcFn get_proc, void *lib_fallback)
  * Backend 1: SDL2 native Wayland / X11 + EGL/GLES2 (preferred on Pop!_OS COSMIC)
  * ------------------------------------------------------------------------- */
 #define SDL_INIT_VIDEO 0x00000020u
-#define SDL_WINDOW_FULLSCREEN    0x00000001u
 #define SDL_WINDOW_OPENGL        0x00000002u
 #define SDL_WINDOW_RESIZABLE     0x00000020u
-#define SDL_WINDOW_MAXIMIZED     0x00000080u
 #define SDL_WINDOW_ALLOW_HIGHDPI 0x00002000u
 #define SDL_WINDOWPOS_CENTERED   0x2FFF0000
 #define SDL_GL_RED_SIZE 0
@@ -1678,18 +1688,12 @@ static void (*pSDL_GL_SwapWindow)(void *);
 static void (*pSDL_GL_GetDrawableSize)(void *, int *, int *);
 static void (*pSDL_GetWindowSize)(void *, int *, int *);
 static void (*pSDL_SetWindowSize)(void *, int, int);
-static uint32_t (*pSDL_GetWindowFlags)(void *);
 static void *(*pSDL_GL_GetProcAddress)(const char *);
 static int (*pSDL_PollEvent)(MinSdlEvent *);
 
 static int g_init_win_w = 800;
 static int g_init_win_h = 480;
 static int g_sdl_init_size_fixed = 0;
-static int g_sdl_last_w = 800;
-static int g_sdl_last_h = 480;
-static int g_sdl_snap_pending = 0;
-static int g_sdl_rejected_w = 0;
-static int g_sdl_rejected_h = 0;
 
 static void sdl_sync_size(void)
 {
@@ -1744,56 +1748,18 @@ static void sdl_pump_events(void)
                    (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                     ev.window.event == SDL_WINDOWEVENT_RESIZED ||
                     ev.window.event == SDL_WINDOWEVENT_EXPOSED)) {
-            if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && pSDL_SetWindowSize) {
+            if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED &&
+                !g_sdl_init_size_fixed && pSDL_SetWindowSize) {
                 int nw = ev.window.data1;
                 int nh = ev.window.data2;
+                g_sdl_init_size_fixed = 1;
                 /* On Wayland/COSMIC, initial configure can subtract the titlebar
                  * height (~36px) from the requested client height, producing
                  * pillarbox black bars (e.g. 800x444). Restore the requested
-                 * 5:3 client area once on startup. */
-                if (!g_sdl_init_size_fixed && nw == g_init_win_w &&
-                    nh > 0 && nh < g_init_win_h && (g_init_win_h - nh) <= 96) {
-                    g_sdl_init_size_fixed = 1;
-                    g_sdl_snap_pending = 1;
-                    g_sdl_rejected_w = nw;
-                    g_sdl_rejected_h = nh;
-                    g_sdl_last_w = g_init_win_w;
-                    g_sdl_last_h = g_init_win_h;
+                 * 5:3 client area once on startup without interfering with
+                 * interactive user resizes. */
+                if (nw == g_init_win_w && nh > 0 && nh < g_init_win_h && (g_init_win_h - nh) <= 96) {
                     pSDL_SetWindowSize(g_sdl_win, g_init_win_w, g_init_win_h);
-                } else if (nw > 0 && nh > 0) {
-                    g_sdl_init_size_fixed = 1;
-                    uint32_t wf = pSDL_GetWindowFlags ? pSDL_GetWindowFlags(g_sdl_win) : 0;
-                    long long diff = (long long)nw * g_fb_h - (long long)nh * g_fb_w;
-                    if (diff < 0) diff = -diff;
-                    if (!(wf & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)) && diff > g_fb_w) {
-                        if (g_sdl_snap_pending && nw == g_sdl_rejected_w && nh == g_sdl_rejected_h) {
-                            /* Compositor forced this size (e.g. tiled); stop snapping. */
-                            g_sdl_snap_pending = 0;
-                            g_sdl_last_w = nw;
-                            g_sdl_last_h = nh;
-                        } else {
-                            int dw = nw - g_sdl_last_w; if (dw < 0) dw = -dw;
-                            int dh = nh - g_sdl_last_h; if (dh < 0) dh = -dh;
-                            int tw, th;
-                            if (dw >= dh) {
-                                tw = nw < 200 ? 200 : nw;
-                                th = (int)(((double)tw * g_fb_h) / (double)g_fb_w + 0.5);
-                            } else {
-                                th = nh < 120 ? 120 : nh;
-                                tw = (int)(((double)th * g_fb_w) / (double)g_fb_h + 0.5);
-                            }
-                            g_sdl_snap_pending = 1;
-                            g_sdl_rejected_w = nw;
-                            g_sdl_rejected_h = nh;
-                            g_sdl_last_w = tw;
-                            g_sdl_last_h = th;
-                            pSDL_SetWindowSize(g_sdl_win, tw, th);
-                        }
-                    } else {
-                        g_sdl_snap_pending = 0;
-                        g_sdl_last_w = nw;
-                        g_sdl_last_h = nh;
-                    }
                 }
             }
             sdl_sync_size();
@@ -1843,7 +1809,6 @@ static int try_init_sdl2(const char *title, double scale)
     *(void **)&pSDL_GL_GetDrawableSize = dlsym(g_sdl_lib, "SDL_GL_GetDrawableSize");
     *(void **)&pSDL_GetWindowSize = dlsym(g_sdl_lib, "SDL_GetWindowSize");
     *(void **)&pSDL_SetWindowSize = dlsym(g_sdl_lib, "SDL_SetWindowSize");
-    *(void **)&pSDL_GetWindowFlags = dlsym(g_sdl_lib, "SDL_GetWindowFlags");
     *(void **)&pSDL_GL_GetProcAddress = dlsym(g_sdl_lib, "SDL_GL_GetProcAddress");
     *(void **)&pSDL_PollEvent = dlsym(g_sdl_lib, "SDL_PollEvent");
     if (!pSDL_Init || !pSDL_CreateWindow || !pSDL_GL_CreateContext || !pSDL_GL_GetProcAddress) {
@@ -1862,10 +1827,7 @@ static int try_init_sdl2(const char *title, double scale)
     int init_h = (int)(480.0 * scale + 0.5);
     g_init_win_w = init_w;
     g_init_win_h = init_h;
-    g_sdl_last_w = init_w;
-    g_sdl_last_h = init_h;
     g_sdl_init_size_fixed = 0;
-    g_sdl_snap_pending = 0;
     pSDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
     pSDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
     pSDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
