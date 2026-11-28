@@ -16,6 +16,18 @@
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <linux/rtc.h>
+#ifndef ABS_MT_SLOT
+#define ABS_MT_SLOT 0x2f
+#endif
+#ifndef ABS_MT_POSITION_X
+#define ABS_MT_POSITION_X 0x35
+#endif
+#ifndef ABS_MT_POSITION_Y
+#define ABS_MT_POSITION_Y 0x36
+#endif
+#ifndef ABS_MT_TRACKING_ID
+#define ABS_MT_TRACKING_ID 0x39
+#endif
 #include <poll.h>
 #include <semaphore.h>
 #include <stdarg.h>

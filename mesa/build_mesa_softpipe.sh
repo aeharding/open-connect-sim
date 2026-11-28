@@ -273,11 +273,13 @@ if [ -d /guest_src/hostgl ]; then
     arm-cmu-gcc -O2 -Wall -Wextra -pthread -shared -fPIC -Wl,-soname,libGLESv2.so.2 \
       /guest_src/hostgl/libgles2_hostgl.c -o "$STAGE$PREFIX/hostgl/libGLESv2.so.2"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/hostgl/libGLESv2.so.2"
+    ln -sf libGLESv2.so.2 "$STAGE$PREFIX/hostgl/libGLESv2.so"
     arm-cmu-gcc -O2 -Wall -Wextra -pthread -shared -fPIC -Wl,-soname,libEGL.so.1 \
       -I"$STAGE$PREFIX/include" -L"$STAGE$PREFIX/hostgl" -L"$STAGE$PREFIX/lib" \
       /guest_src/hostgl/libegl_hostgl.c -lGLESv2 -lwayland-client -ldl \
       -o "$STAGE$PREFIX/hostgl/libEGL.so.1"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/hostgl/libEGL.so.1"
+    ln -sf libEGL.so.1 "$STAGE$PREFIX/hostgl/libEGL.so"
 fi
 
 echo "=== 7. Audit ABI (<= GLIBC_2.11, <= GLIBCXX_3.4.14) ==="

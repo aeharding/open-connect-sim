@@ -108,10 +108,12 @@ def cmd_build_mesa(args: argparse.Namespace, paths: SimPaths) -> int:
     dl = work / "dl"
     dl.mkdir(parents=True, exist_ok=True)
 
-    if not helpers_only:
-        lock = json.loads((mesa_dir / "sources.lock.json").read_text())
-        for rec in lock["sources"].values():
-            _download_verified(rec["url"], dl / rec["filename"], rec["sha256"])
+    lock = json.loads((mesa_dir / "sources.lock.json").read_text())
+    skip_keys = {"libdrm", "mesa"} if helpers_only else set()
+    for name, rec in lock["sources"].items():
+        if name in skip_keys:
+            continue
+        _download_verified(rec["url"], dl / rec["filename"], rec["sha256"])
 
     rootfs = Path(args.rootfs).resolve()
     if not (rootfs / "usr/lib/libstdc++.so.6.0.14").is_file():
