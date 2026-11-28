@@ -753,7 +753,7 @@
  system_ss.add(when: 'CONFIG_EMPTY_SLOT', if_true: files('empty_slot.c'))
  system_ss.add(when: 'CONFIG_LED', if_true: files('led.c'))
  system_ss.add(when: 'CONFIG_PVPANIC_COMMON', if_true: files('pvpanic.c'))
-@@ -164,3 +164,26 @@
+@@ -164,3 +164,29 @@
  
  # HPPA devices
  system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
@@ -780,6 +780,9 @@
 +
 +# Optional completed-frame console sink; only instantiated by selected profile.
 +system_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-functional-fb-v1/functional_fb_console.qemu.c'))
++
++# Stateless host-native 2D/quad rasterizer offload; selected machine only.
++specific_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-host-blit-v1/host_blit.qemu.c'))
 --- a/hw/timer/imx_gpt.c
 +++ b/hw/timer/imx_gpt.c
 @@ -14,6 +14,7 @@

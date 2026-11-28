@@ -82,7 +82,7 @@ while [ ! -S /tmp/wayland-0 ] && [ $i -lt 100 ]; do
 done
 echo "CMU_SIM_BOOT stage=wayland_ready polls=$i"
 
-/jci/scripts/jci-log.sh start >/dev/null 2>&1 &
+nice -n 19 /jci/scripts/jci-log.sh start >/dev/null 2>&1 &
 /jci/lvds/lvds_service >/tmp/lvds.log 2>&1 &
 echo $! > /tmp/lvds_service.pid
 /jci/vim/vim_app >/tmp/vim.log 2>&1 &
@@ -97,7 +97,11 @@ done
 """
 
 OPERA_WRAPPER_TEMPLATE = """#!/bin/sh
-unset LD_PRELOAD
+if [ -f /opt/cmu-lab-gl/lib/libcmu-fastmem.so ]; then
+    export LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-fastmem.so
+else
+    unset LD_PRELOAD
+fi
 export LD_LIBRARY_PATH="/opt/cmu-lab-gl/lib:/jci/lib:/usr/lib:/lib"
 export EGL_PLATFORM=wayland
 export LIBGL_ALWAYS_SOFTWARE=1

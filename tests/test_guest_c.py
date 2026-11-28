@@ -49,6 +49,7 @@ class GuestCHelperTests(unittest.TestCase):
             for so_src, extra in (
                 ("cmu-mmui-nowatchdog.c", ["-fno-builtin-exit"]),
                 ("cmu-viv2d-fast.c", ["-pthread"]),
+                ("cmu-fastmem.c", ["-fno-builtin-memcpy", "-fno-builtin-memmove", "-fno-builtin-memset", "-fno-tree-loop-distribute-patterns"]),
             ):
                 so_out = td / f"lib{Path(so_src).stem}.so"
                 subprocess.check_call(

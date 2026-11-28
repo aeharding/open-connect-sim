@@ -14,11 +14,14 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 typedef struct {
     int32_t left;
@@ -93,10 +96,45 @@ static int g_debug = 0;
 static int g_disabled = 0;
 static unsigned g_dbg_calls = 0;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static volatile uint32_t *g_hb_mmio = NULL;
+
+typedef struct {
+    uint32_t status, op, flags;
+    uint32_t dst_va, dst_stride, src_va, src_stride;
+    int32_t dst_x0, dst_y0, w, h;
+    int32_t p0, p1, p2, p3, p4;
+    uint32_t p5, p6;
+} CmuHbCmd;
+
+static void hb_touch_pages(const uint8_t *base, size_t len, int is_write) {
+    if (!len) return;
+    volatile uint8_t *p = (volatile uint8_t *)base;
+    for (size_t off = 0; off < len; off += 4096u) {
+        uint8_t v = p[off];
+        if (is_write) p[off] = v;
+    }
+    uint8_t last = p[len - 1u];
+    if (is_write) p[len - 1u] = last;
+}
 
 static void init_reals_impl(void) {
     g_debug = (getenv("CMU_VIV2D_DEBUG") != NULL);
     g_disabled = (getenv("CMU_VIV2D_DISABLE") != NULL);
+    if (!g_disabled && getenv("CMU_HOST_BLIT_DISABLE") == NULL) {
+        int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+        if (fd >= 0) {
+            void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x02290000);
+            close(fd);
+            if (m != MAP_FAILED) {
+                volatile uint32_t *r = (volatile uint32_t *)m;
+                if (r[0] == 0x434D5542u) {
+                    g_hb_mmio = r;
+                } else {
+                    munmap(m, 4096);
+                }
+            }
+        }
+    }
     real_SetTarget = dlsym(RTLD_NEXT, "gco2D_SetTarget");
     real_SetColorSource = dlsym(RTLD_NEXT, "gco2D_SetColorSource");
     real_SetSource = dlsym(RTLD_NEXT, "gco2D_SetSource");
@@ -318,6 +356,39 @@ int gco2D_Blit(void *engine, uint32_t rect_count, const gcsRECT *dst_rects,
         if (sx0 + w > src_max_x) w = src_max_x - sx0;
         int h = dy1 - dy0;
         if (w <= 0 || h <= 0) continue;
+
+        /* Native host-CPU blit offload via cmu-host-blit-v1 MMIO doorbell */
+        if (g_hb_mmio && ((uintptr_t)dst_base & 3u) == 0 && ((uintptr_t)src_base & 3u) == 0) {
+            size_t d_start = (size_t)dy0 * st.dst_stride + (size_t)dx0 * 4u;
+            size_t d_span  = (size_t)(h - 1) * st.dst_stride + (size_t)w * 4u;
+            size_t s_start = (size_t)sy0 * st.src_stride + (size_t)sx0 * 4u;
+            size_t s_span  = (size_t)(h - 1) * st.src_stride + (size_t)w * 4u;
+            hb_touch_pages(dst_base + d_start, d_span, 1);
+            hb_touch_pages(src_base + s_start, s_span, 0);
+            CmuHbCmd cmd;
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.op = 2u; /* CMU_HB_OP_BLIT_2D */
+            cmd.flags = (s_alpha ? 1u : 0u) |
+                        (d_alpha ? 2u : 0u) |
+                        (st.blend_enable ? 4u : 0u) |
+                        (((st.src_factor_mode == GCV_BLEND_STRAIGHT) || st.premul_src_in_shader) ? 8u : 0u);
+            cmd.dst_va = st.dst_addr;
+            cmd.dst_stride = st.dst_stride;
+            cmd.src_va = st.src_addr;
+            cmd.src_stride = st.src_stride;
+            cmd.dst_x0 = dx0;
+            cmd.dst_y0 = dy0;
+            cmd.w = w;
+            cmd.h = h;
+            cmd.p0 = sx0;
+            cmd.p1 = sy0;
+            cmd.p2 = (int32_t)ga;
+            cmd.p3 = (int32_t)ga_mode;
+            __sync_synchronize();
+            g_hb_mmio[1] = (uint32_t)(uintptr_t)&cmd;
+            __sync_synchronize();
+            if (cmd.status == 1u) continue;
+        }
 
         /* Fast opaque copy when blend disabled or opaque source with full global alpha */
         int opaque_copy = (!st.blend_enable) ||

@@ -252,10 +252,14 @@ if [ -f /guest_src/cmu-viv2d-fast.c ]; then
     arm-cmu-gcc -O2 -Wall -Wextra -pthread -shared -fPIC /guest_src/cmu-viv2d-fast.c -ldl -o "$STAGE$PREFIX/lib/libcmu-viv2d-fast.so"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/lib/libcmu-viv2d-fast.so"
 fi
+if [ -f /guest_src/cmu-fastmem.c ]; then
+    arm-cmu-gcc -O2 -Wall -Wextra -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset -fno-tree-loop-distribute-patterns -shared -fPIC /guest_src/cmu-fastmem.c -ldl -o "$STAGE$PREFIX/lib/libcmu-fastmem.so"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/lib/libcmu-fastmem.so"
+fi
 
 echo "=== 7. Audit ABI (<= GLIBC_2.11, <= GLIBCXX_3.4.14) ==="
 BAD_VER=0
-for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so libcmu-viv2d-fast.so dri/swrast_dri.so ../bin/cmu-input-bridge ../bin/cmu-wait-opera ../bin/cmu-exec-agent; do
+for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so libcmu-viv2d-fast.so libcmu-fastmem.so dri/swrast_dri.so ../bin/cmu-input-bridge ../bin/cmu-wait-opera ../bin/cmu-exec-agent; do
     [ -f "$f" ] || continue
     VERS=$(arm-linux-gnueabi-readelf -V "$f" | grep -E 'Name: GLIBC|Name: GLIBCXX|Name: CXXABI|Name: GCC' | sort -u || true)
     if echo "$VERS" | grep -qE 'Name: GLIBC_2\.(1[2-9]|[2-9][0-9])|Name: GLIBCXX_3\.4\.(1[5-9]|[2-9][0-9])'; then

@@ -24,6 +24,7 @@
 #include "system/system.h"
 #include "hw/usb/usb.h"
 #include "hw/misc/cmu-vip-startup-cadence-v5/vip_startup.qemu.h"
+#include "hw/misc/cmu-host-blit-v1/host_blit.qemu.h"
 
 /* Creator ref is retained through initialization. A successful child property
  * adds a distinct parent ref; realization also has its upstream bus ownership.
@@ -958,6 +959,8 @@ static void cmu150_ui_empty_hub_init(MachineState *machine)
     if (!qdev_realize(s->child.dev, BUS(bus), &error)) {
         goto fail;
     }
+    /* Stateless host-native 2D/quad rasterizer offload at 0x02290000 (opt-in by guest). */
+    sysbus_create_simple(TYPE_CMU_HOST_BLIT, CMU_HOST_BLIT_ADDR, NULL);
     s->exit_notifier.notify = cmu150_empty_hub_exit;
     qemu_add_exit_notifier(&s->exit_notifier);
     return;

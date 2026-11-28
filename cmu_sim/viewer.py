@@ -258,7 +258,7 @@ async function pollLoop() {
   while (true) {
     try {
       const headers = lastEtag ? {'If-None-Match': lastEtag} : {};
-      const r = await fetch('/api/frame.png', {cache: 'no-store', headers});
+      const r = await fetch('/api/frame.png?wait=1', {cache: 'no-store', headers});
       if (r.status === 200) {
         lastEtag = r.headers.get('ETag');
         const blob = await r.blob();
@@ -275,19 +275,18 @@ async function pollLoop() {
       } else {
         dotEl.classList.remove('ok');
         stateEl.textContent = 'Waiting for framebuffer...';
-        await new Promise(res => setTimeout(res, 400));
+        await new Promise(res => setTimeout(res, 250));
         continue;
       }
       const now = performance.now();
       if (now - lastFpsTs >= 1000) {
-        fpsEl.textContent = (updates * 1000 / (now - lastFpsTs)).toFixed(1) + ' upd/s';
+        fpsEl.textContent = (updates * 1000 / (now - lastFpsTs)).toFixed(1) + ' fps';
         updates = 0; lastFpsTs = now;
       }
-      await new Promise(res => setTimeout(res, 120));
     } catch (_) {
       dotEl.classList.remove('ok');
       stateEl.textContent = 'Reconnecting...';
-      await new Promise(res => setTimeout(res, 800));
+      await new Promise(res => setTimeout(res, 500));
     }
   }
 }
@@ -333,12 +332,13 @@ class LogRingBuffer:
 
 
 class FrameCache:
-    """Background VNC grabber keeping the latest PNG + ETag ready for instant HTTP responses."""
+    """Background VNC grabber keeping the latest PNG + ETag ready for real-time 30fps delivery."""
 
-    def __init__(self, vnc_target: str, interval: float = 0.12) -> None:
+    def __init__(self, vnc_target: str, interval: float = 0.033) -> None:
         self.vnc_target = vnc_target
         self.interval = interval
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._png: Optional[bytes] = None
         self._etag: Optional[str] = None
         self._frame_seq: int = 0
@@ -350,9 +350,23 @@ class FrameCache:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
 
     def latest(self) -> tuple[Optional[bytes], Optional[str], int]:
         with self._lock:
+            return self._png, self._etag, self._frame_seq
+
+    def wait_next(self, seen_etag: Optional[str], timeout: float = 1.5) -> tuple[Optional[bytes], Optional[str], int]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._stop.is_set():
+                if self._png is not None and (seen_etag is None or self._etag != seen_etag):
+                    return self._png, self._etag, self._frame_seq
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self._png, self._etag, self._frame_seq
+                self._cond.wait(timeout=rem)
             return self._png, self._etag, self._frame_seq
 
     def latest_png(self) -> Optional[bytes]:
@@ -369,19 +383,20 @@ class FrameCache:
                     client.connect()
                 rgb = client.grab_rgb(incremental=False)
                 if rgb != last_rgb or self._png is None:
-                    png = encode_png(client.width, client.height, rgb, compress_level=2)
+                    png = encode_png(client.width, client.height, rgb, compress_level=1)
                     etag = f'"{hashlib.sha256(rgb).hexdigest()[:16]}"'
-                    with self._lock:
+                    with self._cond:
                         self._png = png
                         self._etag = etag
                         self._frame_seq += 1
+                        self._cond.notify_all()
                     last_rgb = rgb
                 self._stop.wait(self.interval)
             except Exception:
                 if client is not None:
                     client.close()
                     client = None
-                self._stop.wait(0.5)
+                self._stop.wait(0.25)
         if client is not None:
             client.close()
 
@@ -427,7 +442,8 @@ def start_viewer_server(
             self.end_headers()
 
         def do_GET(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path in ("/", "/index.html"):
                 body = INDEX_HTML.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -437,14 +453,18 @@ def start_viewer_server(
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/api/frame.png":
-                png, etag, _ = cache.latest()
+                inm = self.headers.get("If-None-Match")
+                inm_clean = inm.strip() if inm else None
+                if "wait=1" in parsed.query:
+                    png, etag, _ = cache.wait_next(inm_clean, timeout=1.5)
+                else:
+                    png, etag, _ = cache.latest()
                 if png is None:
                     self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
                     self._cors_headers()
                     self.end_headers()
                     return
-                inm = self.headers.get("If-None-Match")
-                if etag and inm and inm.strip() == etag:
+                if etag and inm_clean and inm_clean == etag:
                     self.send_response(HTTPStatus.NOT_MODIFIED)
                     self._cors_headers()
                     self.send_header("ETag", etag)
@@ -460,6 +480,29 @@ def start_viewer_server(
                 self.send_header("Content-Length", str(len(png)))
                 self.end_headers()
                 self.wfile.write(png)
+            elif path == "/api/stream":
+                self.send_response(HTTPStatus.OK)
+                self._cors_headers()
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                seen_etag: Optional[str] = None
+                try:
+                    while not cache._stop.is_set():
+                        png, etag, _ = cache.wait_next(seen_etag, timeout=2.0)
+                        if png is None or etag == seen_etag:
+                            continue
+                        seen_etag = etag
+                        hdr = (
+                            f"--frame\r\nContent-Type: image/png\r\n"
+                            f"Content-Length: {len(png)}\r\n\r\n"
+                        ).encode("ascii")
+                        self.wfile.write(hdr)
+                        self.wfile.write(png)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
             elif path == "/api/logs":
                 self._send_json(200, {"ok": True, "lines": logs.lines()})
             elif path == "/api/status":

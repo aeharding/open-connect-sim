@@ -16,6 +16,7 @@ Host (Linux / Docker)
 └── qemu-system-arm -M cmu150-ui-console-lab-v1 (GPL-2.0-or-later, out-of-process)
     ├── i.MX6Q/DL dual-core ARM Cortex-A9 (TCG multi-threaded, -smp 2 -m 2048)
     ├── cmu-functional-fb-v1 + cmu-functional-fb-console (IPU BG23 800x480 -> VNC)
+    ├── cmu-host-blit-v1 (0x02290000 stateless host-native 2D/quad/memcpy/memset offload)
     ├── cmu-vivante-control-v10 + vivante_queue (GC320 2D command queue + FE events)
     ├── cmu-serial-panel-v1 (UART0 / ttymxc0 LVDS panel reply peer)
     ├── cmu-vip-startup-cadence-v5 (ECSPI2 VIP/CAN startup handshake peer)
@@ -38,10 +39,10 @@ Host (Linux / Docker)
    - Cross-compiled against a Debian Squeeze `armel` (`glibc 2.11`, Linux `2.6.32` headers) sysroot and linked strictly against the CMU's `libstdc++.so.6.0.14` / `libgcc_s.so.1` / `libffi.so.6.0.1` so every symbol satisfies `<= GLIBC_2.11` and `<= GLIBCXX_3.4.14`.
    - `mesa/patches/softpipe-2d-fastpath.patch` intercepts **both** Opera's 5-instruction RGBA quad shader (`shader_mode == 0`) **and** its 6-instruction DP4 glyph/mask shader (`shader_mode == 1`, including `A8`/`L8`/`I8`/`R8` glyph masks), rasterizing directly to `cbuf_cache[0]` via 16.16 fixed-point stepping and integer `SRC_OVER` blending while eliminating Softpipe's unconditional 64 KiB float tile clear per draw (`cmu_flush_cbuf_fast()`). Observed **0 shader misses** across the full boot. Toggleable via `CMU_SP_NO_FASTPATH=1` / instrumented via `CMU_SP_STATS=1`.
 
-3. **Clean-Room Vivante 2D Compositor Accelerator (`guest/cmu-viv2d-fast.c`)**:
-   - Live guest `/proc/*/stat` profiling revealed `wayland-viv-compositor` consumed **92% of total guest CPU** (`171 CPU-seconds`) inside `libGAL-wl.so`'s CPU 2D fallback blitter.
-   - `libcmu-viv2d-fast.so` (`LD_PRELOAD` for `wayland-viv-compositor` only) intercepts standard public Vivante `gco2D_*` C API calls, replacing unrotated 32bpp opaque/alpha blits with direct `memcpy` and tight pure-integer `SRC_OVER` loops while transparently delegating unsupported operations via `dlsym(RTLD_NEXT)`.
-   - Drops compositor CPU usage by **70×** (`171.1s` → `2.45s`) and accelerates Commander Knob Home Screen repaints from `5.5s` to **`0.80–1.28s`**.
+3. **Host-Native 2D/Quad/Memory Offload (`cmu-host-blit-v1` + `libcmu-viv2d-fast.so` + `libcmu-fastmem.so`)**:
+   - Live guest `/proc/*/stat` profiling revealed `wayland-viv-compositor` consumed **92% of total guest CPU** inside `libGAL-wl.so`, followed by `swrast_dri.so` pixel loops and large `libc` `memcpy`/`memset` calls inside Opera.
+   - `cmu-host-blit-v1` (GPL-2.0-or-later QEMU MMIO device at `0x02290000`) provides a stateless, lock-free single-write doorbell: guest userspace (`swrast_dri.so`, `libcmu-viv2d-fast.so`, and `libcmu-fastmem.so`) fills a stack-allocated 64-byte descriptor, pre-touches 4 KiB pages, and executes one atomic MMIO write. QEMU maps the guest RAM pages once, executes `OP_FILL`, `OP_BLIT_2D`, `OP_QUAD_2D`, `OP_MEMCPY`, or `OP_MEMSET` directly on the native host CPU (~20 GB/s vs. ~15 MB/s in ARM TCG), marks written pages dirty for live migration, and falls back transparently to ARM C if unavailable.
+   - Drops compositor CPU usage by **70×** (`171.1s` → `2.45s`), drops Opera `swrast_dri.so` CPU share from **58% → 8%**, accelerates Commander Knob Home Screen repaints from `5.5s` to **`0.29–0.40s`**, and accelerates Settings launch from `7.7s` to **`5.5s`**.
 
 4. **Opera / MMUI Readiness & Watchdog Guard (`cmu-wait-opera` + `libcmu-mmui-nowatchdog.so`)**:
    - `cmu-wait-opera` listens on `127.0.0.1:2700`, catches Opera's first WebSocket probe, waits a short settle window (`2s`), then signals `sm` to start `jciMMUI` so `jciMMUI` connects cleanly on its first attempt.

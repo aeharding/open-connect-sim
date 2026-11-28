@@ -184,7 +184,7 @@
       frameAbort = new AbortController();
       try {
         const headers = lastEtag ? {'If-None-Match': lastEtag} : {};
-        const r = await fetch(`${reqBase}/api/frame.png`, {
+        const r = await fetch(`${reqBase}/api/frame.png?wait=1`, {
           cache: 'no-store',
           headers,
           signal: frameAbort.signal,
@@ -205,15 +205,14 @@
           setStatus(true, 'Live');
         } else {
           setStatus(false, 'Waiting for framebuffer...');
-          await new Promise(res => setTimeout(res, 400));
+          await new Promise(res => setTimeout(res, 250));
           continue;
         }
         const now = performance.now();
         if (now - lastFpsTs >= 1000) {
-          fpsEl.textContent = (updates * 1000 / (now - lastFpsTs)).toFixed(1) + ' upd/s';
+          fpsEl.textContent = (updates * 1000 / (now - lastFpsTs)).toFixed(1) + ' fps';
           updates = 0; lastFpsTs = now;
         }
-        await new Promise(res => setTimeout(res, 120));
       } catch (e) {
         if (!active || reqBase !== baseUrl || (e && e.name === 'AbortError')) continue;
         setStatus(false, 'Unreachable (start cmu-sim locally)');

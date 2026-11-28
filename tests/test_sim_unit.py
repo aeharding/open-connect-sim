@@ -451,6 +451,17 @@ class OpenConnectSimTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, 304)
                     ctx.exception.close()
 
+                    # Verify /api/frame.png?wait=1 returns 304 when unchanged (short timeout test via immediate 200 without ETag)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/frame.png?wait=1") as r_wait:
+                        self.assertEqual(r_wait.status, 200)
+                        self.assertEqual(r_wait.headers.get("ETag"), etag)
+
+                    # Verify /api/stream emits multipart/x-mixed-replace PNG frames
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stream", timeout=3.0) as r_st:
+                        self.assertIn("multipart/x-mixed-replace", r_st.headers.get("Content-Type", ""))
+                        chunk = r_st.read(64)
+                        self.assertIn(b"--frame", chunk)
+
                     # Verify /api/logs and /api/status
                     logs_j = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs").read())
                     self.assertIn("[  1.0s] GUI_FRAMEWORK ready", logs_j["lines"])

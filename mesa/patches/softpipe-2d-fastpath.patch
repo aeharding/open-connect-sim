@@ -1,6 +1,6 @@
 --- a/src/gallium/drivers/softpipe/sp_prim_vbuf.c
 +++ b/src/gallium/drivers/softpipe/sp_prim_vbuf.c
-@@ -40,6 +40,13 @@
+@@ -40,6 +40,16 @@
  #include "sp_setup.h"
  #include "sp_state.h"
  #include "sp_prim_vbuf.h"
@@ -11,13 +11,85 @@
 +#include <math.h>
 +#include <string.h>
 +#include <stdlib.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
  #include "draw/draw_context.h"
  #include "draw/draw_vbuf.h"
  #include "util/u_memory.h"
-@@ -152,6 +159,627 @@
-    return (cptrf4)((char *)vertex_buffer + index * stride);
+@@ -153,6 +163,748 @@
  }
  
+ 
++/* Optional synchronous host-native 2D/quad accelerator (cmu-host-blit-v1 at 0x02290000).
++ * Falls back transparently to pure-integer ARM C if unavailable or disabled. */
++typedef struct {
++   uint32_t status, op, flags;
++   uint32_t dst_va, dst_stride, src_va, src_stride;
++   int32_t dst_x0, dst_y0, w, h;
++   int32_t p0, p1, p2, p3, p4;
++   uint32_t p5, p6;
++} CmuSpHbCmd;
++
++static volatile uint32_t *cmu_hb_mmio(void)
++{
++   static int inited = 0;
++   static volatile uint32_t *mmio = NULL;
++   if (!inited) {
++      inited = 1;
++      if (getenv("CMU_HOST_BLIT_DISABLE") == NULL) {
++         int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
++         if (fd >= 0) {
++            void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x02290000);
++            close(fd);
++            if (m != MAP_FAILED) {
++               volatile uint32_t *r = (volatile uint32_t *)m;
++               if (r[0] == 0x434D5542u) mmio = r;
++               else munmap(m, 4096);
++            }
++         }
++      }
++   }
++   return mmio;
++}
++
++static inline void cmu_hb_touch(const uint8_t *base, size_t len, int is_write)
++{
++   if (!len) return;
++   volatile uint8_t *p = (volatile uint8_t *)base;
++   for (size_t off = 0; off < len; off += 4096u) {
++      uint8_t v = p[off];
++      if (is_write) p[off] = v;
++   }
++   uint8_t last = p[len - 1u];
++   if (is_write) p[len - 1u] = last;
++}
++
++static boolean cmu_hb_fill(uint8_t *dst_base, unsigned dst_stride,
++                           int x0, int y0, int w, int h, uint32_t pix)
++{
++   volatile uint32_t *mmio = cmu_hb_mmio();
++   if (!mmio || w <= 0 || h <= 0 || ((uintptr_t)dst_base & 3u) != 0 || (dst_stride & 3u) != 0)
++      return FALSE;
++   size_t start = (size_t)y0 * dst_stride + (size_t)x0 * 4u;
++   size_t span  = (size_t)(h - 1) * dst_stride + (size_t)w * 4u;
++   cmu_hb_touch(dst_base + start, span, 1);
++   CmuSpHbCmd cmd;
++   memset(&cmd, 0, sizeof(cmd));
++   cmd.op = 1u; /* CMU_HB_OP_FILL */
++   cmd.dst_va = (uint32_t)(uintptr_t)dst_base;
++   cmd.dst_stride = dst_stride;
++   cmd.dst_x0 = x0;
++   cmd.dst_y0 = y0;
++   cmd.w = w;
++   cmd.h = h;
++   cmd.p0 = (int32_t)pix;
++   __sync_synchronize();
++   mmio[1] = (uint32_t)(uintptr_t)&cmd;
++   __sync_synchronize();
++   return cmd.status == 1u;
++}
++
 +static inline uint32_t cmu_clamp_u8(float f)
 +{
 +   if (!(f > 0.0f)) return 0u;
@@ -98,17 +170,19 @@
 +      sp_flush_tile_cache(tc);
 +      return;
 +   }
-+   if (pix == 0u) {
-+      if (dst_stride == w * 4u) {
-+         memset(dst_base, 0, (size_t)h * dst_stride);
++   if (!cmu_hb_fill(dst_base, dst_stride, 0, 0, (int)w, (int)h, pix)) {
++      if (pix == 0u) {
++         if (dst_stride == w * 4u) {
++            memset(dst_base, 0, (size_t)h * dst_stride);
++         } else {
++            for (uint y = 0; y < h; y++)
++               memset(dst_base + (size_t)y * dst_stride, 0, (size_t)w * 4u);
++         }
 +      } else {
-+         for (uint y = 0; y < h; y++)
-+            memset(dst_base + (size_t)y * dst_stride, 0, (size_t)w * 4u);
-+      }
-+   } else {
-+      for (uint y = 0; y < h; y++) {
-+         uint32_t *row = (uint32_t *)(dst_base + (size_t)y * dst_stride);
-+         for (uint x = 0; x < w; x++) row[x] = pix;
++         for (uint y = 0; y < h; y++) {
++            uint32_t *row = (uint32_t *)(dst_base + (size_t)y * dst_stride);
++            for (uint x = 0; x < w; x++) row[x] = pix;
++         }
 +      }
 +   }
 +   memset(tc->clear_flags, 0, tc->clear_flags_size);
@@ -487,12 +561,14 @@
 +            uint32_t outp = dst_bgra
 +               ? (sb | (sg << 8) | (sr << 16) | ((dst_opaque ? 255u : sa) << 24))
 +               : (sr | (sg << 8) | (sb << 16) | ((dst_opaque ? 255u : sa) << 24));
-+            for (int y = iy0; y < iy1; y++) {
-+               uint32_t *drow = (uint32_t *)(dst_base + (size_t)y * dst_stride) + ix0;
-+               if (outp == 0) {
-+                  memset(drow, 0, (size_t)w * 4);
-+               } else {
-+                  for (int x = 0; x < w; x++) drow[x] = outp;
++            if (!cmu_hb_fill(dst_base, dst_stride, ix0, iy0, w, iy1 - iy0, outp)) {
++               for (int y = iy0; y < iy1; y++) {
++                  uint32_t *drow = (uint32_t *)(dst_base + (size_t)y * dst_stride) + ix0;
++                  if (outp == 0) {
++                     memset(drow, 0, (size_t)w * 4);
++                  } else {
++                     for (int x = 0; x < w; x++) drow[x] = outp;
++                  }
 +               }
 +            }
 +            continue;
@@ -506,6 +582,53 @@
 +      float dv_dy = ((qd->v1 - qd->v0) * (float)tex_h) / (qd->y1 - qd->y0);
 +      float u_start = qd->u0 * (float)tex_w + ((float)ix0 + 0.5f - qd->x0) * du_dx;
 +      float v_start = qd->v0 * (float)tex_h + ((float)iy0 + 0.5f - qd->y0) * dv_dy;
++
++      /* Native host-CPU quad rasterizer offload (handles RGBA, DP4 masks, 1-byte masks, scaling, SRC_OVER) */
++      {
++         volatile uint32_t *mmio = cmu_hb_mmio();
++         const int qh = iy1 - iy0;
++         if (mmio && tex_w <= 65535 && tex_h <= 65535 &&
++             ((uintptr_t)dst_base & 3u) == 0 && (dst_stride & 3u) == 0 &&
++             (src_is_1byte || (((uintptr_t)src_base & 3u) == 0 && (src_stride & 3u) == 0))) {
++            size_t d_start = (size_t)iy0 * dst_stride + (size_t)ix0 * 4u;
++            size_t d_span  = (size_t)(qh - 1) * dst_stride + (size_t)w * 4u;
++            size_t s_span  = (size_t)(tex_h - 1) * src_stride + (size_t)tex_w * (src_is_1byte ? 1u : 4u);
++            cmu_hb_touch(dst_base + d_start, d_span, 1);
++            cmu_hb_touch(src_base, s_span, 0);
++            CmuSpHbCmd cmd;
++            memset(&cmd, 0, sizeof(cmd));
++            cmd.op = 3u; /* CMU_HB_OP_QUAD_2D */
++            cmd.flags = (shader_mode == 1 ? (1u << 0) : 0u) |
++                        (src_bgra ? (1u << 1) : 0u) |
++                        (dst_bgra ? (1u << 2) : 0u) |
++                        (src_opaque ? (1u << 3) : 0u) |
++                        (dst_opaque ? (1u << 4) : 0u) |
++                        (src_is_1byte ? (1u << 5) : 0u) |
++                        (unit_color ? (1u << 6) : 0u) |
++                        (((uint32_t)blend_mode & 3u) << 8);
++            cmd.dst_va = (uint32_t)(uintptr_t)dst_base;
++            cmd.dst_stride = dst_stride;
++            cmd.src_va = (uint32_t)(uintptr_t)src_base;
++            cmd.src_stride = src_stride;
++            cmd.dst_x0 = ix0;
++            cmd.dst_y0 = iy0;
++            cmd.w = w;
++            cmd.h = qh;
++            cmd.p0 = (int32_t)(((uint32_t)tex_w & 0xFFFFu) | (((uint32_t)tex_h & 0xFFFFu) << 16));
++            cmd.p1 = (int32_t)(u_start * 65536.0f);
++            cmd.p2 = (int32_t)(v_start * 65536.0f);
++            cmd.p3 = (int32_t)(du_dx * 65536.0f);
++            cmd.p4 = (int32_t)(dv_dy * 65536.0f);
++            cmd.p5 = (cr & 0xFFu) | ((cg & 0xFFu) << 8) | ((cb_c & 0xFFu) << 16) | ((ca & 0xFFu) << 24);
++            cmd.p6 = src_is_1byte
++               ? ((byte_w & 0xFFu) | ((byte_bias & 0xFFu) << 8))
++               : ((dp_w0 & 0xFFu) | ((dp_w1 & 0xFFu) << 8) | ((dp_w2 & 0xFFu) << 16) | ((dp_w3 & 0xFFu) << 24));
++            __sync_synchronize();
++            mmio[1] = (uint32_t)(uintptr_t)&cmd;
++            __sync_synchronize();
++            if (cmd.status == 1u) continue;
++         }
++      }
 +
 +      /* Ultra-fast 1:1 unblended unit-color copy (RGBA mode 0) */
 +      if (shader_mode == 0 && blend_mode == 0 && unit_color &&
@@ -639,10 +762,11 @@
 +   return TRUE;
 +}
 +
- 
++
  /**
   * draw elements / indexed primitives
-@@ -167,6 +795,7 @@
+  */
+@@ -167,6 +919,7 @@
     const boolean flatshade_first = softpipe->rasterizer->flatshade_first;
     unsigned i;
  
@@ -650,7 +774,7 @@
     switch (cvbr->prim) {
     case PIPE_PRIM_POINTS:
        for (i = 0; i < nr; i++) {
-@@ -364,6 +993,7 @@
+@@ -364,6 +1117,7 @@
     const boolean flatshade_first = softpipe->rasterizer->flatshade_first;
     unsigned i;
  
@@ -658,3 +782,67 @@
     switch (cvbr->prim) {
     case PIPE_PRIM_POINTS:
        for (i = 0; i < nr; i++) {
+--- a/src/gallium/drivers/softpipe/sp_tile_cache.c
++++ b/src/gallium/drivers/softpipe/sp_tile_cache.c
+@@ -460,6 +460,61 @@
+          ++inuse;
+       }
+ 
++      /* Skip float tile allocation and packing entirely when no clear flags are set,
++       * or execute pure-integer clear directly for untouched 8888 surfaces. */
++      boolean has_clear = FALSE;
++      boolean all_clear = FALSE;
++      if (tc->clear_flags && tc->clear_flags_size > 0) {
++         const unsigned nwords = tc->clear_flags_size / sizeof(uint);
++         all_clear = (nwords > 0);
++         for (unsigned wi = 0; wi < nwords; wi++) {
++            if (tc->clear_flags[wi] != 0) has_clear = TRUE;
++            if (tc->clear_flags[wi] != ~0u) all_clear = FALSE;
++         }
++      }
++      if (!has_clear) {
++         tc->last_tile_addr.bits.invalid = 1;
++         return;
++      }
++      if (all_clear && tc->num_maps == 1 && tc->surface && tc->transfer[0] && tc->transfer_map[0]) {
++         enum pipe_format fmt = tc->surface->format;
++         boolean is_bgra = FALSE, force_opaque = FALSE, is_8888 = FALSE;
++         switch (fmt) {
++         case PIPE_FORMAT_B8G8R8A8_UNORM: is_bgra = TRUE;  force_opaque = FALSE; is_8888 = TRUE; break;
++         case PIPE_FORMAT_B8G8R8X8_UNORM: is_bgra = TRUE;  force_opaque = TRUE;  is_8888 = TRUE; break;
++         case PIPE_FORMAT_R8G8B8A8_UNORM: is_bgra = FALSE; force_opaque = FALSE; is_8888 = TRUE; break;
++         case PIPE_FORMAT_R8G8B8X8_UNORM: is_bgra = FALSE; force_opaque = TRUE;  is_8888 = TRUE; break;
++         default: break;
++         }
++         if (is_8888) {
++            struct pipe_transfer *pt = tc->transfer[0];
++            uint8_t *dst_base = (uint8_t *)tc->transfer_map[0];
++            const unsigned dst_stride = pt->stride;
++            const uint w = pt->box.width, h = pt->box.height;
++            float f0 = tc->clear_color.f[0], f1 = tc->clear_color.f[1];
++            float f2 = tc->clear_color.f[2], f3 = tc->clear_color.f[3];
++            uint32_t cr = !(f0 > 0.0f) ? 0u : (f0 >= 1.0f ? 255u : (uint32_t)(f0 * 255.0f + 0.5f));
++            uint32_t cg = !(f1 > 0.0f) ? 0u : (f1 >= 1.0f ? 255u : (uint32_t)(f1 * 255.0f + 0.5f));
++            uint32_t cb = !(f2 > 0.0f) ? 0u : (f2 >= 1.0f ? 255u : (uint32_t)(f2 * 255.0f + 0.5f));
++            uint32_t ca = force_opaque ? 255u : (!(f3 > 0.0f) ? 0u : (f3 >= 1.0f ? 255u : (uint32_t)(f3 * 255.0f + 0.5f)));
++            uint32_t pix = is_bgra
++               ? (cb | (cg << 8) | (cr << 16) | (ca << 24))
++               : (cr | (cg << 8) | (cb << 16) | (ca << 24));
++            if (pix == 0u) {
++               if (dst_stride == w * 4u) memset(dst_base, 0, (size_t)h * dst_stride);
++               else for (uint y = 0; y < h; y++) memset(dst_base + (size_t)y * dst_stride, 0, (size_t)w * 4u);
++            } else {
++               for (uint y = 0; y < h; y++) {
++                  uint32_t *row = (uint32_t *)(dst_base + (size_t)y * dst_stride);
++                  for (uint x = 0; x < w; x++) row[x] = pix;
++               }
++            }
++            memset(tc->clear_flags, 0, tc->clear_flags_size);
++            tc->last_tile_addr.bits.invalid = 1;
++            return;
++         }
++      }
++
+       if (!tc->tile)
+          tc->tile = sp_alloc_tile(tc);
+ 

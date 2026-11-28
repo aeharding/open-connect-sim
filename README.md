@@ -2,11 +2,11 @@
 
 A fast, bring-your-own-firmware (BYO-firmware) **Mazda Connect CMU** simulator running the real ARMv7 Linux kernel, Wayland compositor, `jciMMUI`, and Opera HMI under native `qemu-system-arm` with:
 
-- **Real Mazda Connect HMI** — unmodified `/jci/opera/opera`, `/jci/gui/index.html`, `jciMMUI`, and `wayland-viv-compositor` rendered via a cross-compiled Mesa 18.3.6 Gallium Softpipe GLES2/Wayland stack (with custom pure-integer 2D quad + glyph/mask fast paths) and a clean-room `libcmu-viv2d-fast.so` compositor 2D blitter (`70×` compositor CPU reduction), strictly targeting the CMU's `glibc 2.11` ABI.
-- **~62-second cold boot & ~1–2 second live VM snapshot resume** — boot from cold kernel to a settled 5-icon Mazda Connect Home Screen in **`62.2s`**, save a live QEMU VM snapshot, and resume straight into an interactive Home Screen in **`1.1–1.4 seconds`** (zero-copy initrd).
-- **Sub-second interactive touchscreen + Mazda Commander Knob** — lightweight guest `uinput` bridge (`/dev/ttymxc2`) supporting `800×480` touch coordinates and Commander Knob controls (`cw`, `ccw`, `up`, `down`, `left`, `right`, `select`, `back`, `home`) with **`0.80–1.28s`** first-paint response on the Home Screen.
+- **Real Mazda Connect HMI** — unmodified `/jci/opera/opera`, `/jci/gui/index.html`, `jciMMUI`, and `wayland-viv-compositor` rendered via a cross-compiled Mesa 18.3.6 Gallium Softpipe GLES2/Wayland stack (with pure-integer 2D quad + glyph/mask fast paths and `sp_tile_cache` fast flush), `libcmu-viv2d-fast.so` (`70×` compositor CPU drop), `libcmu-fastmem.so` (`>=32 KiB` memory offload), and a stateless QEMU host-native 2D/quad accelerator (`cmu-host-blit-v1` at `0x02290000`), strictly targeting the CMU's `glibc 2.11` ABI.
+- **Fast cold boot & ~1–2 second live VM snapshot resume** — boot from cold kernel to a settled 5-icon Mazda Connect Home Screen in **`62–99s`**, save a live QEMU VM snapshot (`~2.8s`), and resume straight into an interactive Home Screen in **`1.1–2.6 seconds`** (zero-copy initrd).
+- **Real-time touchscreen + Mazda Commander Knob (`~0.29s` response)** — lightweight guest `uinput` bridge (`/dev/ttymxc2`) supporting `800×480` touch coordinates and Commander Knob controls (`cw`, `ccw`, `up`, `down`, `left`, `right`, `select`, `back`, `home`) with **`0.29–0.40s`** first-paint response on the Home Screen (**~19× faster** than baseline).
 - **Live guest `exec`, `push`, `pull` & Python `SimHarness` CI SDK** — run shell commands inside a restored snapshot (`cmu-sim exec`), hot-push `open-connect` overlays in **`~0.7s`** without rebooting (`cmu-sim push`), and write clean end-to-end tests with [`cmu_sim/harness.py`](cmu_sim/harness.py).
-- **Zero-dependency HTML5 cockpit (local + GitHub Pages)** — live 800×480 canvas (`ETag`/`304`), touch ripple feedback, on-screen Commander Knob, keyboard shortcuts, collapsible live HMI/UART console (`/api/logs`), and CORS/Private-Network-Access support for connecting directly from **[https://aeharding.github.io/open-connect-sim/](https://aeharding.github.io/open-connect-sim/)**.
+- **30 FPS zero-dependency HTML5 cockpit (local + GitHub Pages)** — live 800×480 display with zero-delay `/api/frame.png?wait=1` long-polling + `/api/stream` multipart push, touch ripple feedback, on-screen Commander Knob, keyboard shortcuts, collapsible live HMI/UART console (`/api/logs`), and CORS/Private-Network-Access support for connecting directly from **[https://aeharding.github.io/open-connect-sim/](https://aeharding.github.io/open-connect-sim/)**.
 - **Zero OEM code in this repository** — 100% clean-room simulator code, build recipes, and open-source patches. You supply your own legally obtained Mazda Connect firmware locally.
 
 ## Measured Performance (x86_64 Linux Host, `-smp 2 -m 2048` ARM TCG)
@@ -19,10 +19,10 @@ A fast, bring-your-own-firmware (BYO-firmware) **Mazda Connect CMU** simulator r
 | `Disclaimer` dialog ready (`Dialog3Tmplt1`) | ~160s | **52.5s** | **3.0×** |
 | **Full 5-icon Home Screen (`MainMenuTmplt1` complete)** | **~290–320s** | **62.2s** | **~5×** |
 | `wayland-viv-compositor` cumulative guest CPU | 171.1 CPU-s (92%) | **2.45 CPU-s** | **70×** |
-| Live Commander Knob `cw`/`ccw` first paint on Home Screen | 5.5s | **0.80–1.28s** | **~5–7×** |
-| **Live VM snapshot restore → running 5-icon Home Screen** | 1.1–1.8s | **1.1–1.4s** | Instant |
+| Live Commander Knob `cw`/`ccw` first paint on Home Screen | 5.5s | **0.29–0.40s** | **~14–19×** |
+| **Live VM snapshot restore → running 5-icon Home Screen** | 1.1–1.8s | **1.1–2.6s** | Instant |
 | Hot-push mod file into live restored snapshot (`cmu-sim push`) | *(cold reboot)* | **0.67s** | Instant |
-| Open deep HMI apps (Applications / Settings) | — | **3.8s / 7.7s** | Verified |
+| Open deep HMI apps (Applications / Settings) | 7.7s (Settings) | **3.8s / 5.5s** | Verified |
 
 > **RAM & SMP tuning notes:** `-smp 2 -m 2048` is the fastest default (matching the i.MX6DL dual-core layout with `1131 MiB` available after the kernel's `~599 MiB` fixed DMA/IPU/GPU/VPU carveout). `-m 1024` (`449 MiB` available) also boots cleanly to the 5-icon Home Screen (`102.4s`), while `-m 768` / `-m 512` cannot unpack the `314 MiB` uncompressed initramfs alongside the `599 MiB` kernel reservation. `-smp 4` is slower than `-smp 2` under ARMv7 MTTCG due to cross-vCPU contention.
 
