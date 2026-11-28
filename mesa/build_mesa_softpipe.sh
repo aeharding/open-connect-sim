@@ -256,10 +256,26 @@ if [ -f /guest_src/cmu-fastmem.c ]; then
     arm-cmu-gcc -O2 -Wall -Wextra -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset -fno-tree-loop-distribute-patterns -shared -fPIC /guest_src/cmu-fastmem.c -ldl -o "$STAGE$PREFIX/lib/libcmu-fastmem.so"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/lib/libcmu-fastmem.so"
 fi
+if [ -d /guest_src/hostgl ]; then
+    mkdir -p "$STAGE$PREFIX/hostgl"
+    arm-cmu-gcc -O2 -Wall -Wextra /guest_src/hostgl/cmu-hostgl-probe.c -o "$STAGE$PREFIX/bin/cmu-hostgl-probe"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/bin/cmu-hostgl-probe"
+    arm-cmu-gcc -O2 -Wall -Wextra -shared -fPIC -Wl,-soname,libwayland-egl.so.0 \
+      /guest_src/hostgl/libwayland-egl.c -o "$STAGE$PREFIX/hostgl/libwayland-egl.so.0"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/hostgl/libwayland-egl.so.0"
+    arm-cmu-gcc -O2 -Wall -Wextra -pthread -shared -fPIC -Wl,-soname,libGLESv2.so.2 \
+      /guest_src/hostgl/libgles2_hostgl.c -o "$STAGE$PREFIX/hostgl/libGLESv2.so.2"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/hostgl/libGLESv2.so.2"
+    arm-cmu-gcc -O2 -Wall -Wextra -pthread -shared -fPIC -Wl,-soname,libEGL.so.1 \
+      -I"$STAGE$PREFIX/include" -L"$STAGE$PREFIX/hostgl" -L"$STAGE$PREFIX/lib" \
+      /guest_src/hostgl/libegl_hostgl.c -lGLESv2 -lwayland-client -ldl \
+      -o "$STAGE$PREFIX/hostgl/libEGL.so.1"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/hostgl/libEGL.so.1"
+fi
 
 echo "=== 7. Audit ABI (<= GLIBC_2.11, <= GLIBCXX_3.4.14) ==="
 BAD_VER=0
-for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so libcmu-viv2d-fast.so libcmu-fastmem.so dri/swrast_dri.so ../bin/cmu-input-bridge ../bin/cmu-wait-opera ../bin/cmu-exec-agent; do
+for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so libcmu-viv2d-fast.so libcmu-fastmem.so dri/swrast_dri.so ../bin/cmu-input-bridge ../bin/cmu-wait-opera ../bin/cmu-exec-agent ../bin/cmu-hostgl-probe ../hostgl/libEGL.so.1 ../hostgl/libGLESv2.so.2 ../hostgl/libwayland-egl.so.0; do
     [ -f "$f" ] || continue
     VERS=$(arm-linux-gnueabi-readelf -V "$f" | grep -E 'Name: GLIBC|Name: GLIBCXX|Name: CXXABI|Name: GCC' | sort -u || true)
     if echo "$VERS" | grep -qE 'Name: GLIBC_2\.(1[2-9]|[2-9][0-9])|Name: GLIBCXX_3\.4\.(1[5-9]|[2-9][0-9])'; then

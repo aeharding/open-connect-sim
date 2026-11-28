@@ -22,9 +22,11 @@
 #include "hw/misc/cmu-functional-fb-v1/functional_fb_console.qemu.h"
 #include "qemu/error-report.h"
 #include "system/system.h"
+#include "hw/sd/sd.h"
 #include "hw/usb/usb.h"
 #include "hw/misc/cmu-vip-startup-cadence-v5/vip_startup.qemu.h"
 #include "hw/misc/cmu-host-blit-v1/host_blit.qemu.h"
+#include "hw/misc/cmu-host-gl-v1/host_gl.qemu.h"
 
 /* Creator ref is retained through initialization. A successful child property
  * adds a distinct parent ref; realization also has its upstream bus ownership.
@@ -961,6 +963,23 @@ static void cmu150_ui_empty_hub_init(MachineState *machine)
     }
     /* Stateless host-native 2D/quad rasterizer offload at 0x02290000 (opt-in by guest). */
     sysbus_create_simple(TYPE_CMU_HOST_BLIT, CMU_HOST_BLIT_ADDR, NULL);
+    /* Host GLES2 command-stream passthrough at 0x022A0000 (WebGL2 / Host GL). */
+    sysbus_create_simple(TYPE_CMU_HOST_GL, CMU_HOST_GL_ADDR, NULL);
+    /* Optional SD cards on uSDHC2/uSDHC3 (sdhci-esdhc-imx.1/.2 -> /dev/mmcblk*)
+     * enabling fast on-demand ext2 block rootfs without initramfs unpack. */
+    for (int sd_i = 0; sd_i < 2; sd_i++) {
+        DriveInfo *sd_dinfo = drive_get(IF_SD, 0, sd_i);
+        if (sd_dinfo) {
+            BusState *sd_bus = qdev_get_child_bus(DEVICE(&soc->esdhc[sd_i + 1]), "sd-bus");
+            if (sd_bus) {
+                DeviceState *card = qdev_new(TYPE_SD_CARD);
+                qdev_prop_set_drive_err(card, "drive",
+                                        blk_by_legacy_dinfo(sd_dinfo),
+                                        &error_fatal);
+                qdev_realize_and_unref(card, sd_bus, &error_fatal);
+            }
+        }
+    }
     s->exit_notifier.notify = cmu150_empty_hub_exit;
     qemu_add_exit_notifier(&s->exit_notifier);
     return;

@@ -102,16 +102,28 @@ if [ -f /opt/cmu-lab-gl/lib/libcmu-fastmem.so ]; then
 else
     unset LD_PRELOAD
 fi
-export LD_LIBRARY_PATH="/opt/cmu-lab-gl/lib:/jci/lib:/usr/lib:/lib"
-export EGL_PLATFORM=wayland
-export LIBGL_ALWAYS_SOFTWARE=1
-export GALLIUM_DRIVER=softpipe
-export LIBGL_DRIVERS_PATH="/opt/cmu-lab-gl/lib/dri"
+if [ -x /opt/cmu-lab-gl/bin/cmu-hostgl-probe ] && /opt/cmu-lab-gl/bin/cmu-hostgl-probe; then
+    export LD_LIBRARY_PATH="/opt/cmu-lab-gl/hostgl:/opt/cmu-lab-gl/lib:/jci/lib:/usr/lib:/lib"
+    echo "CMU_LAB_OPERA_GL mode=hostgl" > /dev/console 2>/dev/null || true
+else
+    export LD_LIBRARY_PATH="/opt/cmu-lab-gl/lib:/jci/lib:/usr/lib:/lib"
+    export EGL_PLATFORM=wayland
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=softpipe
+    export LIBGL_DRIVERS_PATH="/opt/cmu-lab-gl/lib/dri"
+fi
 export XDG_RUNTIME_DIR="/tmp"
 export WAYLAND_DISPLAY="wayland-0"
 export FREETYPE_FONT_SET=YES
 export OPERA_DIR="/jci/opera/opera_dir"
-export OPERA_HOME="/jci/opera/opera_home/"
+if [ -d /tmp/opera_home ]; then
+    export OPERA_HOME="/tmp/opera_home/"
+elif [ ! -w /jci/opera/opera_home ]; then
+    /bin/busybox cp -a /jci/opera/opera_home /tmp/opera_home 2>/dev/null || /bin/busybox mkdir -p /tmp/opera_home
+    export OPERA_HOME="/tmp/opera_home/"
+else
+    export OPERA_HOME="/jci/opera/opera_home/"
+fi
 export OPERA_FONTS="/jci/fonts"
 cd /jci/opera
 echo "CMU_LAB_OPERA_LAUNCH pid=$$ args=$*" > /dev/console 2>/dev/null || true
@@ -313,6 +325,18 @@ def assemble_run_initrd(
         dst = ov / "opt/cmu-lab-gl/bin/cmu-exec-agent"
         shutil.copy2(exec_agent, dst)
         dst.chmod(0o755)
+    hostgl_probe = mesa_bin / "cmu-hostgl-probe"
+    if hostgl_probe.is_file():
+        dst = ov / "opt/cmu-lab-gl/bin/cmu-hostgl-probe"
+        shutil.copy2(hostgl_probe, dst)
+        dst.chmod(0o755)
+    hostgl_src = paths.mesa_stage / "hostgl"
+    if hostgl_src.is_dir():
+        hostgl_dst = ov / "opt/cmu-lab-gl/hostgl"
+        hostgl_dst.mkdir(parents=True, exist_ok=True)
+        for entry in hostgl_src.iterdir():
+            if entry.is_file():
+                shutil.copy2(entry, hostgl_dst / entry.name)
 
     sim_init = ov / "cmu-sim-init"
     sim_init.write_text(SIM_INIT_TEMPLATE)

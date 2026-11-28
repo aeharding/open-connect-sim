@@ -89,6 +89,247 @@ new_bind = '''    /* A cached TB can run on different vCPUs on one host thread.
 if new_bind not in ts:
     assert ts.count(old_bind) == 1, "Unexpected tcg-target.c.inc anchor"
     tcg.write_text(ts.replace(old_bind, new_bind))
+
+# 3. Cache regular MEMFS block images in direct WASM RAM on Emscripten so vCPU
+#    SDHCI reads/writes never invoke proxied POSIX pread()/pwrite() under BQL
+#    (eliminates AB-BA main-thread proxy deadlocks and runs at memory bandwidth).
+fp = Path('/work/source/qemu/block/file-posix.c')
+fs = fp.read_text()
+if 'em_ram_buf' not in fs:
+    fs = fs.replace(
+        '    int fd;\n    bool use_lock;',
+        '    int fd;\n    bool use_lock;\n#ifdef __EMSCRIPTEN__\n    uint8_t *em_ram_buf;\n    int64_t em_ram_size;\n#endif',
+        1,
+    )
+    fs = fs.replace(
+        '#include "qemu/osdep.h"',
+        '#include "qemu/osdep.h"\n#ifdef __EMSCRIPTEN__\nuint8_t *cmu_em_ram_blk_buf;\nint64_t cmu_em_ram_blk_size;\n#endif',
+        1,
+    )
+    fs = fs.replace(
+        '    ret = 0;\nfail:\n    if (ret < 0 && s->fd != -1) {',
+        '''#ifdef __EMSCRIPTEN__
+    if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (int64_t)(1024LL * 1024LL * 1024LL)) {
+        uint8_t *buf = g_try_malloc((size_t)st.st_size);
+        if (buf) {
+            int64_t done = 0;
+            bool ok = true;
+            while (done < st.st_size) {
+                ssize_t n = pread(s->fd, buf + done, (size_t)MIN(st.st_size - done, 4 * 1024 * 1024), done);
+                if (n <= 0) { ok = false; break; }
+                done += n;
+            }
+            if (ok) {
+                s->em_ram_buf = buf;
+                s->em_ram_size = st.st_size;
+                cmu_em_ram_blk_buf = buf;
+                cmu_em_ram_blk_size = st.st_size;
+                (void)ftruncate(s->fd, 0);
+                info_report("CMU_EM_RAM_BLK cached=%" PRId64 " bytes", st.st_size);
+            } else {
+                g_free(buf);
+                warn_report("CMU_EM_RAM_BLK read failed");
+            }
+        } else {
+            warn_report("CMU_EM_RAM_BLK alloc failed for %" PRId64 " bytes", (int64_t)st.st_size);
+        }
+    }
+#endif
+    ret = 0;
+fail:
+    if (ret < 0 && s->fd != -1) {''',
+        1,
+    )
+    fs = fs.replace(
+        '''raw_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
+              QEMUIOVector *qiov, BdrvRequestFlags flags)
+{
+    return raw_co_prw(bs, &offset, bytes, qiov, QEMU_AIO_READ, flags);
+}
+
+static int coroutine_fn GRAPH_RDLOCK
+raw_co_pwritev(BlockDriverState *bs, int64_t offset, int64_t bytes,
+               QEMUIOVector *qiov, BdrvRequestFlags flags)
+{
+    return raw_co_prw(bs, &offset, bytes, qiov, QEMU_AIO_WRITE, flags);
+}''',
+        '''raw_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
+              QEMUIOVector *qiov, BdrvRequestFlags flags)
+{
+#ifdef __EMSCRIPTEN__
+    BDRVRawState *s = bs->opaque;
+    if (s->em_ram_buf) {
+        if (offset < 0 || bytes < 0 || offset + bytes > s->em_ram_size) {
+            return -EIO;
+        }
+        qemu_iovec_from_buf(qiov, 0, s->em_ram_buf + offset, bytes);
+        return 0;
+    }
+#endif
+    return raw_co_prw(bs, &offset, bytes, qiov, QEMU_AIO_READ, flags);
+}
+
+static int coroutine_fn GRAPH_RDLOCK
+raw_co_pwritev(BlockDriverState *bs, int64_t offset, int64_t bytes,
+               QEMUIOVector *qiov, BdrvRequestFlags flags)
+{
+#ifdef __EMSCRIPTEN__
+    BDRVRawState *s = bs->opaque;
+    if (s->em_ram_buf) {
+        if (offset < 0 || bytes < 0 || offset + bytes > s->em_ram_size) {
+            return -EIO;
+        }
+        qemu_iovec_to_buf(qiov, 0, s->em_ram_buf + offset, bytes);
+        return 0;
+    }
+#endif
+    return raw_co_prw(bs, &offset, bytes, qiov, QEMU_AIO_WRITE, flags);
+}''',
+        1,
+    )
+    fs = fs.replace(
+        '''static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+    RawPosixAIOData acb;
+    int ret;
+
+    ret = fd_open(bs);''',
+        '''static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+    RawPosixAIOData acb;
+    int ret;
+#ifdef __EMSCRIPTEN__
+    if (s->em_ram_buf) {
+        return 0;
+    }
+#endif
+
+    ret = fd_open(bs);''',
+        1,
+    )
+    fs = fs.replace(
+        '''static int64_t raw_getlength(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+    int ret;
+    int64_t size;
+
+    ret = fd_open(bs);''',
+        '''static int64_t raw_getlength(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+    int ret;
+    int64_t size;
+#ifdef __EMSCRIPTEN__
+    if (s->em_ram_buf) {
+        return s->em_ram_size;
+    }
+#endif
+
+    ret = fd_open(bs);''',
+        1,
+    )
+    fs = fs.replace(
+        '''static int64_t coroutine_fn raw_co_getlength(BlockDriverState *bs)
+{
+    return raw_getlength(bs);
+}''',
+        '''static int64_t coroutine_fn raw_co_getlength(BlockDriverState *bs)
+{
+#ifdef __EMSCRIPTEN__
+    BDRVRawState *s = bs->opaque;
+    if (s->em_ram_buf) {
+        return s->em_ram_size;
+    }
+#endif
+    return raw_getlength(bs);
+}''',
+        1,
+    )
+    fs = fs.replace(
+        '''static void raw_close(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    if (s->fd >= 0) {''',
+        '''static void raw_close(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+#ifdef __EMSCRIPTEN__
+    if (cmu_em_ram_blk_buf == s->em_ram_buf) {
+        cmu_em_ram_blk_buf = NULL;
+        cmu_em_ram_blk_size = 0;
+    }
+    g_free(s->em_ram_buf);
+    s->em_ram_buf = NULL;
+    s->em_ram_size = 0;
+#endif
+
+    if (s->fd >= 0) {''',
+        1,
+    )
+    fp.write_text(fs)
+
+# 4. Bypass QEMU coroutine/AIO_WAIT_WHILE per 512B sector in hw/sd/sd.c on Emscripten
+sdp = Path('/work/source/qemu/hw/sd/sd.c')
+sds = sdp.read_text()
+if 'cmu_em_ram_blk_buf' not in sds:
+    sds = sds.replace(
+        '''static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+{
+    trace_sdcard_read_block(addr, len);
+    addr += sd_part_offset(sd);
+    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+        fprintf(stderr, "sd_blk_read: read error on host side\\n");
+    }
+}
+
+static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+{
+    trace_sdcard_write_block(addr, len);
+    addr += sd_part_offset(sd);
+    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+        fprintf(stderr, "sd_blk_write: write error on host side\\n");
+    }
+}''',
+        '''static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+{
+    trace_sdcard_read_block(addr, len);
+    addr += sd_part_offset(sd);
+#ifdef __EMSCRIPTEN__
+    extern uint8_t *cmu_em_ram_blk_buf;
+    extern int64_t cmu_em_ram_blk_size;
+    if (cmu_em_ram_blk_buf && addr + len <= (uint64_t)cmu_em_ram_blk_size) {
+        memcpy(sd->data, cmu_em_ram_blk_buf + addr, len);
+        return;
+    }
+#endif
+    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+        fprintf(stderr, "sd_blk_read: read error on host side\\n");
+    }
+}
+
+static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+{
+    trace_sdcard_write_block(addr, len);
+    addr += sd_part_offset(sd);
+#ifdef __EMSCRIPTEN__
+    extern uint8_t *cmu_em_ram_blk_buf;
+    extern int64_t cmu_em_ram_blk_size;
+    if (cmu_em_ram_blk_buf && addr + len <= (uint64_t)cmu_em_ram_blk_size) {
+        memcpy(cmu_em_ram_blk_buf + addr, sd->data, len);
+        return;
+    }
+#endif
+    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+        fprintf(stderr, "sd_blk_write: write error on host side\\n");
+    }
+}''',
+        1,
+    )
+    sdp.write_text(sds)
 PY
     echo "$PATCH_HASH" > "$STAMP"
 fi

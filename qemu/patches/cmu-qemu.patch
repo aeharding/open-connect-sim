@@ -456,7 +456,7 @@
 +            imx_receive(s, buf, n);
 +        }
 +    }
-+    timer_mod(&cmu_wasm_input_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 20);
++    timer_mod(&cmu_wasm_input_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 50);
 +}
 +#endif
  
@@ -792,7 +792,7 @@
  system_ss.add(when: 'CONFIG_EMPTY_SLOT', if_true: files('empty_slot.c'))
  system_ss.add(when: 'CONFIG_LED', if_true: files('led.c'))
  system_ss.add(when: 'CONFIG_PVPANIC_COMMON', if_true: files('pvpanic.c'))
-@@ -164,3 +164,29 @@
+@@ -164,3 +164,32 @@
  
  # HPPA devices
  system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
@@ -822,6 +822,9 @@
 +
 +# Stateless host-native 2D/quad rasterizer offload; selected machine only.
 +specific_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-host-blit-v1/host_blit.qemu.c'))
++
++# Host GLES2 command-stream passthrough; selected machine only.
++specific_ss.add(when: 'CONFIG_IMX', if_true: files('cmu-host-gl-v1/host_gl.qemu.c'))
 --- a/hw/timer/imx_gpt.c
 +++ b/hw/timer/imx_gpt.c
 @@ -14,6 +14,7 @@
@@ -856,7 +859,17 @@
  
      trace_imx_gpt_set_freq(clksrc, s->freq);
  
-@@ -389,7 +404,7 @@
+@@ -253,6 +268,9 @@
+         imx_gpt_update_int(s);
+     } else {
+         /* New timeout value */
++        if (s->cmu_pr24_compat && limit == 0) {
++            limit = 1;
++        }
+         s->next_timeout = timeout;
+ 
+         /* reset the limit to the computed range */
+@@ -389,7 +407,7 @@
      switch (offset >> 2) {
      case 0:
          oldreg = s->cr;
@@ -865,7 +878,7 @@
          if (s->cr & GPT_CR_SWR) { /* force reset */
              /* handle the reset */
              imx_gpt_soft_reset(DEVICE(s));
-@@ -416,7 +431,7 @@
+@@ -416,7 +434,7 @@
          break;
  
      case 1: /* Prescaler */
@@ -874,7 +887,7 @@
          ptimer_transaction_begin(s->timer);
          imx_gpt_set_freq(s);
          ptimer_transaction_commit(s->timer);
-@@ -542,6 +557,17 @@
+@@ -542,6 +560,17 @@
      s->clocks = imx31_gpt_clocks;
  }
  

@@ -46,7 +46,7 @@ with SimHarness.from_snapshot("homescreen.snap", failure_artifact_dir="artifacts
 
 ## Browser WebAssembly
 
-The [GitHub Pages playground](https://aeharding.github.io/open-connect-sim/) runs `qemu-system-arm.wasm` entirely inside your browser with no backend server. Drop a Mazda Connect `.up` firmware package directly onto the page — the browser unpacks it locally, merges the open-source Mesa Softpipe + input overlay, caches it in IndexedDB, and boots in WebAssembly. Files never leave your device. See [docs/GITHUB_PAGES.md](docs/GITHUB_PAGES.md) for details (`qemu/build_qemu_wasm.sh`).
+The [GitHub Pages playground](https://aeharding.github.io/open-connect-sim/) runs `qemu-system-arm.wasm` entirely inside your browser with no backend server. Drop a Mazda Connect `.up` firmware package directly onto the page — the browser unpacks it locally, merges the open-source WebGL2 HostGL / Mesa overlay, caches it in IndexedDB, and boots in WebAssembly with direct WebGL2 GPU passthrough (`cmu-host-gl-v1`, falling back to Mesa Softpipe when WebGL2 is unavailable). Files never leave your device. See [docs/GITHUB_PAGES.md](docs/GITHUB_PAGES.md) for details (`qemu/build_qemu_wasm.sh`).
 
 ## Repository layout
 
@@ -55,7 +55,7 @@ The [GitHub Pages playground](https://aeharding.github.io/open-connect-sim/) run
 | [cmu_sim/](cmu_sim/) | Python CLI, QEMU runner, QMP/VNC/exec clients, viewer, and `SimHarness` |
 | [qemu/](qemu/) | Custom i.MX6 CMU board, device models, host-blit offload, and WASM build script |
 | [mesa/](mesa/) | Mesa 18.3.6 Softpipe cross-build recipe and 2D/glyph fast-path patch |
-| [guest/](guest/) | Guest helpers (`cmu-input-bridge`, `cmu-exec-agent`, `cmu-wait-opera`, `cmu-viv2d-fast`, `cmu-fastmem`, `cmu-mmui-nowatchdog`) |
+| [guest/](guest/) | Guest helpers (`hostgl/` GLES2→WebGL2 shim, `cmu-input-bridge`, `cmu-exec-agent`, `cmu-wait-opera`, `cmu-viv2d-fast`, `cmu-fastmem`, `cmu-mmui-nowatchdog`) |
 | [site/](site/) | Client-side WebAssembly simulator UI published to GitHub Pages |
 | [tests/](tests/) | Host Python, C11/ASan, and guest PTY tests (`python3 -m unittest discover -s tests -v`) |
 | [docs/](docs/) | Architecture, performance benchmarks, CI guide, and verification matrix |
