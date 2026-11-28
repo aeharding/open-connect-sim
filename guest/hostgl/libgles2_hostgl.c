@@ -8,6 +8,7 @@
  * for 100% WebGL2 compatibility.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -15,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "cmu_hostgl_proto.h"
@@ -104,6 +107,10 @@ typedef char GLchar;
 #define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
 #define GL_ALIASED_POINT_SIZE_RANGE     0x846D
 #define GL_ALIASED_LINE_WIDTH_RANGE     0x846E
+#define GL_DEPTH_RANGE                  0x0B70
+#define GL_COLOR_CLEAR_VALUE            0x0C22
+#define GL_BLEND_COLOR                  0x8005
+#define GL_DEPTH_CLEAR_VALUE            0x0B73
 
 #define HGL_CMD_BUF_CAP  (2u * 1024u * 1024u)
 #define HGL_RESP_BUF_CAP (2u * 1024u * 1024u)
@@ -124,6 +131,7 @@ typedef struct {
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t *g_mmio = NULL;
+static int g_sock_fd = -1;
 static uint32_t g_caps = 0;
 static uint8_t *g_cmd_buf = NULL;
 static size_t g_cmd_pos = 0;
@@ -134,6 +142,10 @@ static GLint g_unpack_align = 4;
 static GLint g_pack_align = 4;
 static GLint g_viewport[4] = {0, 0, 800, 480};
 static GLint g_scissor[4] = {0, 0, 800, 480};
+static GLfloat g_clear_color[4] = {0.f, 0.f, 0.f, 0.f};
+static GLfloat g_blend_color[4] = {0.f, 0.f, 0.f, 0.f};
+static GLfloat g_depth_range[2] = {0.f, 1.f};
+static GLfloat g_clear_depth = 1.f;
 static GLuint g_array_buf = 0;
 static GLuint g_elem_buf = 0;
 static GLuint g_cur_prog = 0;
@@ -146,10 +158,62 @@ static int g_scratch_inited = 0;
 
 static inline size_t align4(size_t n) { return (n + 3u) & ~3u; }
 
+static int sock_write_all(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int sock_read_all(int fd, void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = recv(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
 static int init_mmio_locked(void)
 {
-    if (g_mmio) {
+    if (g_sock_fd >= 0 || g_mmio) {
         return (g_caps & CMU_HGL_CAP_PRESENT) != 0;
+    }
+    /* Prefer Unix domain socket transport (native user-mode host renderer) if present */
+    const char *sock_path = getenv("CMU_HOSTGL_SOCK");
+    if (!sock_path || !sock_path[0]) sock_path = "/tmp/cmu-hostgl.sock";
+    if (strlen(sock_path) < sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sfd >= 0) {
+            struct sockaddr_un sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sun_family = AF_UNIX;
+            strcpy(sa.sun_path, sock_path);
+            if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+                g_sock_fd = sfd;
+                g_caps = CMU_HGL_CAP_PRESENT | CMU_HGL_CAP_DIRECT_CANVAS;
+                g_cmd_buf = malloc(HGL_CMD_BUF_CAP);
+                g_resp_buf = malloc(HGL_RESP_BUF_CAP);
+                return (g_cmd_buf != NULL && g_resp_buf != NULL);
+            }
+            close(sfd);
+        }
     }
     int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
     if (fd >= 0) {
@@ -180,7 +244,7 @@ static int init_mmio_locked(void)
             }
         }
     }
-    return (g_mmio != NULL && g_cmd_buf != NULL && g_resp_buf != NULL);
+    return ((g_sock_fd >= 0 || g_mmio != NULL) && g_cmd_buf != NULL && g_resp_buf != NULL);
 }
 
 int cmu_hgl_init_mmio(void)
@@ -198,9 +262,38 @@ uint32_t cmu_hgl_get_caps(void)
 
 static uint32_t submit_locked(uint32_t flags, void *resp_out, uint32_t resp_cap)
 {
-    if (!g_mmio || g_cmd_pos == 0) {
+    if ((g_sock_fd < 0 && !g_mmio) || g_cmd_pos == 0) {
         g_cmd_pos = 0;
         return 0;
+    }
+    if (g_sock_fd >= 0) {
+        uint32_t hdr[3] = { (uint32_t)g_cmd_pos, resp_cap, flags };
+        if (sock_write_all(g_sock_fd, hdr, sizeof(hdr)) != 0 ||
+            sock_write_all(g_sock_fd, g_cmd_buf, g_cmd_pos) != 0) {
+            g_cmd_pos = 0;
+            return 0;
+        }
+        g_cmd_pos = 0;
+        uint32_t resp_len = 0;
+        if (sock_read_all(g_sock_fd, &resp_len, 4) != 0) {
+            return 0;
+        }
+        if (resp_len > 0) {
+            if (resp_out && resp_len <= resp_cap) {
+                if (sock_read_all(g_sock_fd, resp_out, resp_len) != 0) return 0;
+            } else {
+                /* Drain unexpected excess bytes */
+                uint8_t sink[256];
+                uint32_t rem = resp_len;
+                while (rem > 0) {
+                    uint32_t chunk = rem > sizeof(sink) ? (uint32_t)sizeof(sink) : rem;
+                    if (sock_read_all(g_sock_fd, sink, chunk) != 0) return 0;
+                    rem -= chunk;
+                }
+                return 0;
+            }
+        }
+        return resp_len;
     }
     CmuHostGlSubmit sub;
     memset(&sub, 0, sizeof(sub));
@@ -413,6 +506,7 @@ void glDisable(GLenum cap)
 void glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
     pthread_mutex_lock(&g_mu);
+    g_clear_color[0] = r; g_clear_color[1] = g; g_clear_color[2] = b; g_clear_color[3] = a;
     uint8_t *p = cmd_reserve(HGL_CMD_CLEAR_COLOR, 16);
     if (p) { put_f32(p, 0, r); put_f32(p, 4, g); put_f32(p, 8, b); put_f32(p, 12, a); }
     pthread_mutex_unlock(&g_mu);
@@ -421,6 +515,7 @@ void glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 void glClearDepthf(GLclampf d)
 {
     pthread_mutex_lock(&g_mu);
+    g_clear_depth = d;
     uint8_t *p = cmd_reserve(HGL_CMD_CLEAR_DEPTHF, 4);
     if (p) put_f32(p, 0, d);
     pthread_mutex_unlock(&g_mu);
@@ -469,6 +564,7 @@ void glDepthFunc(GLenum func)
 void glDepthRangef(GLclampf n, GLclampf f)
 {
     pthread_mutex_lock(&g_mu);
+    g_depth_range[0] = n; g_depth_range[1] = f;
     uint8_t *p = cmd_reserve(HGL_CMD_DEPTH_RANGEF, 8);
     if (p) { put_f32(p, 0, n); put_f32(p, 4, f); }
     pthread_mutex_unlock(&g_mu);
@@ -501,6 +597,7 @@ void glPolygonOffset(GLfloat factor, GLfloat units)
 void glBlendColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
     pthread_mutex_lock(&g_mu);
+    g_blend_color[0] = r; g_blend_color[1] = g; g_blend_color[2] = b; g_blend_color[3] = a;
     uint8_t *p = cmd_reserve(HGL_CMD_BLEND_COLOR, 16);
     if (p) { put_f32(p, 0, r); put_f32(p, 4, g); put_f32(p, 8, b); put_f32(p, 12, a); }
     pthread_mutex_unlock(&g_mu);
@@ -1252,6 +1349,29 @@ void glGetIntegerv(GLenum pname, GLint *params)
 void glGetFloatv(GLenum pname, GLfloat *params)
 {
     if (!params) return;
+    pthread_mutex_lock(&g_mu);
+    if (pname == GL_COLOR_CLEAR_VALUE) {
+        memcpy(params, g_clear_color, 16);
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    if (pname == GL_BLEND_COLOR) {
+        memcpy(params, g_blend_color, 16);
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    if (pname == GL_DEPTH_RANGE) {
+        params[0] = g_depth_range[0];
+        params[1] = g_depth_range[1];
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    if (pname == GL_DEPTH_CLEAR_VALUE) {
+        params[0] = g_clear_depth;
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    pthread_mutex_unlock(&g_mu);
     if (pname == GL_ALIASED_POINT_SIZE_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE) {
         params[0] = 1.0f;
         params[1] = 64.0f;

@@ -18,9 +18,11 @@ from . import __version__
 from .exec_client import ExecAgentClient
 from .firmware import import_firmware, sha256_file
 from .input_client import InputBridgeClient
+from .native_user import NativeConfig, NativeControlClient, NativeSession, ensure_hostgl_native
 from .paths import SimPaths, default_state_dir, repo_root
 from .qmp import QmpClient
 from .runner import RunConfig, SimulatorSession
+from .up_extract import extract_up_firmware, import_rootfs_directory
 from .viewer import start_viewer_server
 from .vnc import capture_screenshot
 
@@ -61,27 +63,55 @@ def _control_dir(paths: SimPaths, name: str) -> Path:
 
 
 def cmd_import(args: argparse.Namespace, paths: SimPaths) -> int:
+    if args.up:
+        manifest = extract_up_firmware(
+            paths,
+            Path(args.up).resolve(),
+            password=args.password,
+        )
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.rootfs and not args.kernel:
+        manifest = import_rootfs_directory(paths, Path(args.rootfs).resolve())
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if not args.kernel:
+        raise ValueError("Provide --up <firmware.up>, --rootfs <dir>, or --initramfs-gz <file> --kernel <zImage>")
     manifest = import_firmware(
         paths,
         rootfs_dir=Path(args.rootfs).resolve() if args.rootfs else None,
         initramfs_gz=Path(args.initramfs_gz).resolve() if args.initramfs_gz else None,
         kernel=Path(args.kernel).resolve(),
     )
+    if args.rootfs:
+        import_rootfs_directory(paths, Path(args.rootfs).resolve())
     print(json.dumps(manifest, indent=2))
     return 0
 
 
+def _require_docker(purpose: str) -> None:
+    if not shutil.which("docker"):
+        raise RuntimeError(
+            f"Docker is required for one-time {purpose} build, but `docker` was not found on PATH.\n"
+            "Install Docker (e.g. `sudo apt install docker.io` and `sudo usermod -aG docker $USER`) "
+            "and re-run. Once built, Docker is never needed at runtime."
+        )
+
+
 def cmd_build_mesa(args: argparse.Namespace, paths: SimPaths) -> int:
+    _require_docker("ARMv7 guest helpers / Mesa")
     root = repo_root()
     mesa_dir = root / "mesa"
     guest_dir = root / "guest"
-    lock = json.loads((mesa_dir / "sources.lock.json").read_text())
+    helpers_only = bool(getattr(args, "helpers_only", False))
     work = paths.state_dir / "mesa"
     dl = work / "dl"
     dl.mkdir(parents=True, exist_ok=True)
 
-    for rec in lock["sources"].values():
-        _download_verified(rec["url"], dl / rec["filename"], rec["sha256"])
+    if not helpers_only:
+        lock = json.loads((mesa_dir / "sources.lock.json").read_text())
+        for rec in lock["sources"].values():
+            _download_verified(rec["url"], dl / rec["filename"], rec["sha256"])
 
     rootfs = Path(args.rootfs).resolve()
     if not (rootfs / "usr/lib/libstdc++.so.6.0.14").is_file():
@@ -95,6 +125,7 @@ def cmd_build_mesa(args: argparse.Namespace, paths: SimPaths) -> int:
         [
             "docker", "run", "--rm",
             "-u", f"{os.getuid()}:{os.getgid()}",
+            "-e", f"GUEST_HELPERS_ONLY={'1' if helpers_only else '0'}",
             "-v", f"{work}:/work",
             "-v", f"{rootfs}:/ro_rootfs:ro",
             "-v", f"{guest_dir}:/guest_src:ro",
@@ -103,11 +134,15 @@ def cmd_build_mesa(args: argparse.Namespace, paths: SimPaths) -> int:
             image, "bash", "/build.sh",
         ]
     )
-    print(f"Mesa Softpipe + guest helpers installed at {paths.mesa_stage}")
+    if helpers_only:
+        print(f"ARMv7 guest helpers installed at {paths.mesa_stage}")
+    else:
+        print(f"Mesa Softpipe + guest helpers installed at {paths.mesa_stage}")
     return 0
 
 
 def cmd_build_qemu(args: argparse.Namespace, paths: SimPaths) -> int:
+    _require_docker("QEMU")
     root = repo_root()
     qemu_dir = root / "qemu"
     lock = json.loads((qemu_dir / "sources.lock.json").read_text())
@@ -126,17 +161,93 @@ def cmd_build_qemu(args: argparse.Namespace, paths: SimPaths) -> int:
         [
             "docker", "run", "--rm",
             "-u", f"{os.getuid()}:{os.getgid()}",
+            "-e", f"QEMU_USER_ONLY={'1' if getattr(args, 'user_only', False) else '0'}",
             "-v", f"{work}:/work",
             "-v", f"{qemu_dir}:/plan:ro",
             "-v", f"{out_dir}:/out",
             image, "bash", "/plan/build_qemu.sh",
         ]
     )
-    print(f"Built qemu-system-arm at {paths.qemu_bin}")
+    if getattr(args, "user_only", False):
+        print(f"Built static qemu-arm at {paths.qemu_user_bin}")
+    else:
+        print(f"Built qemu-arm ({paths.qemu_user_bin}) and qemu-system-arm ({paths.qemu_bin})")
     return 0
 
 
+def cmd_build_hostgl(args: argparse.Namespace, paths: SimPaths) -> int:
+    out = ensure_hostgl_native(paths, force=True)
+    print(f"Built native GLES2 host renderer at {out}")
+    return 0
+
+
+def _native_ready(paths: SimPaths) -> bool:
+    return (
+        shutil.which("bwrap") is not None
+        and paths.rootfs_dir.is_dir()
+        and paths.qemu_user_bin.is_file()
+        and (paths.mesa_stage / "lib" / "libcmu-user-compat.so").is_file()
+    )
+
+
 def cmd_run(args: argparse.Namespace, paths: SimPaths) -> int:
+    firmware_arg = args.up or getattr(args, "firmware", None)
+    if firmware_arg:
+        fw_p = Path(firmware_arg).resolve()
+        if fw_p.is_dir():
+            if not paths.rootfs_dir.is_dir():
+                print(f"Importing rootfs directory {fw_p} (one-time) ...", flush=True)
+                import_rootfs_directory(paths, fw_p)
+        else:
+            need_extract = not paths.rootfs_dir.is_dir()
+            if not need_extract and paths.firmware_manifest.is_file():
+                try:
+                    mf = json.loads(paths.firmware_manifest.read_text())
+                    if mf.get("source_type") != "up" or mf.get("source_name") != fw_p.name:
+                        need_extract = True
+                except Exception:
+                    need_extract = True
+            if need_extract:
+                print(f"Extracting {fw_p.name} into {paths.rootfs_dir} (one-time) ...", flush=True)
+                extract_up_firmware(paths, fw_p, password=args.password)
+
+    backend = args.backend
+    if backend == "auto":
+        if args.snapshot or args.save_snapshot or args.docker_image:
+            backend = "qemu"
+        elif _native_ready(paths) or paths.rootfs_dir.is_dir():
+            backend = "native"
+        elif paths.base_cpio.is_file() and paths.kernel.is_file():
+            backend = "qemu"
+        else:
+            backend = "native"
+
+    if backend == "native":
+        # One-command auto-setup for humans: automatically build static qemu-arm
+        # and guest helpers on first run if missing!
+        if not paths.qemu_user_bin.is_file():
+            print("First-time setup: building static qemu-arm (~30s) ...", flush=True)
+            cmd_build_qemu(argparse.Namespace(image=None, user_only=True), paths)
+        compat_so = paths.mesa_stage / "lib" / "libcmu-user-compat.so"
+        hostgl_so = paths.mesa_stage / "hostgl" / "libGLESv2.so.2"
+        if (not compat_so.is_file() or not hostgl_so.is_file()) and paths.rootfs_dir.is_dir():
+            print("First-time setup: building ARMv7 guest helpers (~15s) ...", flush=True)
+            cmd_build_mesa(argparse.Namespace(rootfs=str(paths.rootfs_dir), image=None, helpers_only=True), paths)
+
+        ncfg = NativeConfig(
+            run_name=args.name,
+            mod_dir=Path(args.mod_dir).resolve() if args.mod_dir else None,
+            mod_target=args.mod_target,
+            auto_agree=not args.no_auto_agree,
+            headless=args.headless or args.no_web,
+            scale=args.scale,
+            opera_settle_sec=args.opera_settle_sec,
+            timeout_sec=args.timeout,
+            screenshot_out=Path(args.screenshot).resolve() if args.screenshot else None,
+            verbose=args.verbose,
+        )
+        return NativeSession(paths, ncfg).run_interactive()
+
     cfg = RunConfig(
         run_name=args.name,
         mod_dir=Path(args.mod_dir).resolve() if args.mod_dir else None,
@@ -158,6 +269,29 @@ def cmd_run(args: argparse.Namespace, paths: SimPaths) -> int:
 
 
 def cmd_input(args: argparse.Namespace, paths: SimPaths) -> int:
+    meta = _session_meta(paths, args.name)
+    ctrl_sock = Path(meta["ctrl_sock"]) if meta.get("ctrl_sock") else (_control_dir(paths, args.name) / "ctrl.sock")
+    if not args.socket and meta.get("backend") == "native" and ctrl_sock.exists():
+        ncli = NativeControlClient(ctrl_sock)
+        if args.action == "ping":
+            print(ncli.stats())
+            return 0
+        if args.action == "tap":
+            if len(args.params) != 2:
+                print("Usage: cmu-sim input tap <x> <y>", file=sys.stderr)
+                return 2
+            print(ncli.tap(int(args.params[0]), int(args.params[1])))
+            return 0
+        if args.action == "key":
+            if len(args.params) != 1:
+                print("Usage: cmu-sim input key <name|keycode>", file=sys.stderr)
+                return 2
+            print(ncli.key(args.params[0]))
+            return 0
+        if args.action == "raw":
+            print(ncli.send(" ".join(args.params)))
+            return 0
+
     sock = args.socket or str(_control_dir(paths, args.name) / "input.sock")
     client = InputBridgeClient(sock)
     if args.action == "ping":
@@ -233,6 +367,14 @@ def cmd_pull(args: argparse.Namespace, paths: SimPaths) -> int:
 
 
 def cmd_screenshot(args: argparse.Namespace, paths: SimPaths) -> int:
+    meta = _session_meta(paths, args.name)
+    ctrl_sock = Path(meta["ctrl_sock"]) if meta.get("ctrl_sock") else (_control_dir(paths, args.name) / "ctrl.sock")
+    if not args.vnc and meta.get("backend") == "native" and ctrl_sock.exists():
+        rc = NativeControlClient(ctrl_sock).screenshot(args.output)
+        out = Path(args.output)
+        sz = out.stat().st_size if out.is_file() else 0
+        print(f"Saved {args.output} ({sz} bytes, native={rc})")
+        return 0 if rc == "OK" else 1
     vnc = args.vnc or str(_control_dir(paths, args.name) / "vnc.sock")
     w, h, nz, dg = capture_screenshot(vnc, args.output)
     print(f"Saved {args.output} ({w}x{h} nonzero_rgb={nz} sha={dg})")
@@ -279,14 +421,17 @@ def cmd_viewer(args: argparse.Namespace, paths: SimPaths) -> int:
 def cmd_doctor(args: argparse.Namespace, paths: SimPaths) -> int:
     checks = {
         "state_dir": str(paths.state_dir),
+        "bwrap_available": shutil.which("bwrap") is not None,
+        "firmware_rootfs_native": paths.rootfs_dir.is_dir(),
+        "qemu_arm_user": paths.qemu_user_bin.is_file(),
+        "hostgl_native": paths.hostgl_bin.is_file(),
+        "guest_user_compat": (paths.mesa_stage / "lib/libcmu-user-compat.so").is_file(),
+        "guest_hostgl_gles2": (paths.mesa_stage / "hostgl/libGLESv2.so.2").is_file(),
+        "guest_mmui_nowatchdog": (paths.mesa_stage / "lib/libcmu-mmui-nowatchdog.so").is_file(),
+        "guest_wait_opera": (paths.mesa_stage / "bin/cmu-wait-opera").is_file(),
         "firmware_base_cpio": paths.base_cpio.is_file(),
         "firmware_kernel": paths.kernel.is_file(),
         "mesa_swrast_dri": (paths.mesa_stage / "lib/dri/swrast_dri.so").is_file(),
-        "guest_viv2d_fast": (paths.mesa_stage / "lib/libcmu-viv2d-fast.so").is_file(),
-        "guest_mmui_nowatchdog": (paths.mesa_stage / "lib/libcmu-mmui-nowatchdog.so").is_file(),
-        "guest_input_bridge": (paths.mesa_stage / "bin/cmu-input-bridge").is_file(),
-        "guest_wait_opera": (paths.mesa_stage / "bin/cmu-wait-opera").is_file(),
-        "guest_exec_agent": (paths.mesa_stage / "bin/cmu-exec-agent").is_file(),
         "qemu_system_arm": paths.qemu_bin.is_file(),
         "docker_available": shutil.which("docker") is not None,
     }
@@ -305,33 +450,46 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-dir", help="Cache/state directory (default: $CMU_SIM_HOME or ~/.cache/open-connect-sim)")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_imp = sub.add_parser("import", help="Import user-supplied CMU firmware into local pruned initramfs cache")
+    p_imp = sub.add_parser("import", help="Import user-supplied CMU firmware (.up archive or rootfs directory)")
+    p_imp.add_argument("--up", help="Path to Mazda Connect .up firmware update archive (recommended)")
+    p_imp.add_argument("--password", help="Optional .up archive password override")
     p_imp.add_argument("--rootfs", help="Path to extracted CMU rootfs directory")
     p_imp.add_argument("--initramfs-gz", help="Path to existing CMU initramfs.cpio.gz")
-    p_imp.add_argument("--kernel", required=True, help="Path to CMU kernel zImage")
+    p_imp.add_argument("--kernel", help="Path to CMU kernel zImage (only required for full-system qemu backend)")
 
     p_bm = sub.add_parser("build-mesa", help="Cross-build Mesa 18.3.6 Softpipe + guest helpers via Docker")
     p_bm.add_argument("--rootfs", required=True, help="Path to user CMU rootfs (read-only ABI reference)")
     p_bm.add_argument("--image", help="Docker image tag")
+    p_bm.add_argument("--helpers-only", action="store_true", help="Only build fast native ARMv7 guest helpers (~15s, skips Mesa Softpipe)")
 
-    p_bq = sub.add_parser("build-qemu", help="Build custom CMU qemu-system-arm binary via Docker")
+    p_bq = sub.add_parser("build-qemu", help="Build custom static qemu-arm (user-mode) and qemu-system-arm via Docker")
     p_bq.add_argument("--image", help="Docker image tag")
+    p_bq.add_argument("--user-only", action="store_true", help="Only build fast static qemu-arm for native mode")
 
-    p_run = sub.add_parser("run", help="Boot CMU simulator (cold boot or instant snapshot restore)")
+    sub.add_parser("build-hostgl", help="Build native Linux GLES2/GL host renderer (host/cmu-hostgl-native.c)")
+
+    p_run = sub.add_parser("run", help="Boot CMU simulator (one-command native Linux window by default)")
+    p_run.add_argument("firmware", nargs="?", help="Optional Mazda Connect .up firmware file or rootfs dir (cached after first run)")
     p_run.add_argument("--name", default="default", help="Session name under runs/")
-    p_run.add_argument("--mod-dir", help="Host directory overlaid onto guest rootfs (e.g. open-connect app)")
-    p_run.add_argument("--snapshot", help="Restore live VM snapshot file (~1-2s resume)")
-    p_run.add_argument("--save-snapshot", help="Auto-save live VM snapshot once Home Screen is ready")
-    p_run.add_argument("--web-port", type=int, default=8080, help="Built-in HTML5 viewer port (default: 8080)")
+    p_run.add_argument("--up", help="Path to Mazda Connect .up firmware archive (alias for positional firmware arg)")
+    p_run.add_argument("--password", help="Optional .up archive password override")
+    p_run.add_argument("--backend", choices=["auto", "native", "qemu"], default="auto", help="Execution backend (default: auto -> native)")
+    p_run.add_argument("--mod", "--mod-dir", dest="mod_dir", help="Host directory live-mounted into guest (rootfs tree or single app folder)")
+    p_run.add_argument("--mod-target", help="Explicit guest mount path for --mod (e.g. /jci/gui/apps/_openconnect)")
+    p_run.add_argument("--headless", action="store_true", help="Run without opening a desktop window (offscreen EGL/GLX)")
+    p_run.add_argument("--scale", type=float, default=1.0, help="Initial native window scale factor (default: 1.0)")
+    p_run.add_argument("--snapshot", help="Restore live VM snapshot file (~1-2s resume, qemu backend)")
+    p_run.add_argument("--save-snapshot", help="Auto-save live VM snapshot once Home Screen is ready (qemu backend)")
+    p_run.add_argument("--web-port", type=int, default=8080, help="Built-in HTML5 viewer port for qemu backend (default: 8080)")
     p_run.add_argument("--web-host", default="127.0.0.1", help="HTML5 viewer bind address")
-    p_run.add_argument("--no-web", action="store_true", help="Disable built-in HTML5 viewer (headless CI mode)")
+    p_run.add_argument("--no-web", action="store_true", help="Disable HTML5 viewer / desktop window (headless CI mode)")
     p_run.add_argument("--no-auto-agree", action="store_true", help="Do not auto-accept Disclaimer screen")
     p_run.add_argument("--cpus", type=int, default=2)
     p_run.add_argument("--ram-mb", type=int, default=2048)
-    p_run.add_argument("--opera-settle-sec", type=int, default=2)
-    p_run.add_argument("--docker-image", help="Run QEMU inside a Docker container image instead of directly on host")
+    p_run.add_argument("--opera-settle-sec", type=int, default=1)
+    p_run.add_argument("--docker-image", help="Run full-system QEMU inside a Docker container image")
     p_run.add_argument("--timeout", type=float, help="Auto-stop after N seconds (useful for CI)")
-    p_run.add_argument("--screenshot", help="Save a PNG screenshot on snapshot restore/save")
+    p_run.add_argument("--screenshot", help="Save a PNG screenshot once Home Screen is ready")
     p_run.add_argument("-v", "--verbose", action="store_true")
 
     p_in = sub.add_parser("input", help="Send touchscreen or Commander Knob input to a running simulator")
@@ -390,6 +548,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "import": cmd_import,
         "build-mesa": cmd_build_mesa,
         "build-qemu": cmd_build_qemu,
+        "build-hostgl": cmd_build_hostgl,
         "run": cmd_run,
         "input": cmd_input,
         "exec": cmd_exec,

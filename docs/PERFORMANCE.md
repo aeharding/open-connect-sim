@@ -1,8 +1,23 @@
 # Performance & Tuning
 
-All measurements below were collected on an x86_64 Linux host (AMD Ryzen Embedded V1500B, 2.2 GHz) running native `qemu-system-arm` with `-smp 2 -m 2048` ARM TCG.
+All measurements below were collected on an x86_64 Linux host (AMD Ryzen Embedded V1500B, 2.2 GHz) running 100% unmodified Mazda Connect 74.00.324A OEM ARMv7 userspace binaries.
 
-## Measured Milestones
+## Lightweight Native Mode (`bwrap` + static `qemu-arm` + `cmu-hostgl-native`)
+
+Zero kernel emulation, zero root, zero browser — runs OEM ARMv7 daemons directly on the host Linux kernel with full multi-core host scheduling and 1:1 native GLES2 GPU passthrough over a Unix domain socket (`/tmp/cmu-hostgl.sock`).
+
+| Milestone / Action | Full-System QEMU (`-smp 2`) | **Lightweight Native** | Speedup vs. Full-System |
+| :--- | :--- | :--- | :--- |
+| D-Bus + Wayland compositor + Service Manager | 13.7s | **0.44s** | **31×** |
+| First GPU frame from Opera | 32.6s | **3.5s** | **9.3×** |
+| Opera WebSocket ready (`jciMMUI` port 2700) | 30.1s | **6.5–7.4s** | **~4.3×** |
+| `SYSTEM_NormalState` reached | ~48s | **10.5s** | **4.6×** |
+| Disclaimer dialog ready (`Dialog3Tmplt1`) | 52.5s | **12.1s** | **4.3×** |
+| Full 5-icon Home Screen (`MainMenuTmplt1`) | 62.2s | **15.8s** (16.7s transition complete) | **3.9×** |
+| Commander Knob `cw`/`ccw` smooth GPU animation | 0.29–0.40s | **< 0.1s (native GPU swaps)** | Native FPS |
+| Live mod edit turnaround (`--mod-dir` bind-mount) | 0.67s (`cmu-sim push`) | **0.0s (instant host bind-mount)** | Instant |
+
+## Full-System QEMU Mode (`qemu-system-arm -smp 2 -m 2048`)
 
 | Milestone / Action | Initial Baseline | Current | Speedup |
 | :--- | :--- | :--- | :--- |

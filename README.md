@@ -1,29 +1,50 @@
 # open-connect-sim
 
-Bring-your-own-firmware **Mazda Connect CMU** simulator running the real ARMv7 kernel, Wayland compositor, `jciMMUI`, and Opera HMI under `qemu-system-arm` — natively for fast development and CI, or client-side in WebAssembly.
+Bring-your-own-firmware **Mazda Connect CMU** simulator running the real unmodified OEM ARMv7 Wayland compositor (`wayland-viv-compositor`), `dbus`, `sm`, `jciMMUI`, and Opera HMI — **close to the metal on native Linux** (~12–16s cold boot, native GPU GLES2 window, zero kernel boot, zero root, zero browser), with full-system `qemu-system-arm` and browser WebAssembly backends also available.
 
 Built for developing and testing [open-connect](https://github.com/aeharding/open-connect) on North American Mazda Connect **74.00.324 NA N** without physical bench hardware. No OEM binaries or firmware URLs are hosted here.
 
 [Browser simulator](https://aeharding.github.io/open-connect-sim/) · [Architecture](docs/ARCHITECTURE.md) · [Performance](docs/PERFORMANCE.md) · [CI integration](docs/CI_INTEGRATION.md) · [Confidence matrix](docs/CONFIDENCE.md)
 
-## Quick start (native CLI)
+## Quick start (lightweight native Linux — one command)
 
-Build QEMU and the cross-compiled Mesa Softpipe + guest helpers once (via Docker), then import your local firmware dump:
+On Pop!_OS / Ubuntu / Debian, install the two host prerequisites once:
+
+```sh
+sudo apt install bubblewrap gcc zlib1g-dev libsdl2-2.0-0
+```
+
+Then just pass your Mazda Connect `.up` firmware package to `./cmu-sim run` — first run automatically extracts the firmware and builds the lightweight native runtime once, and opens a native Wayland/COSMIC GPU window:
+
+```sh
+./cmu-sim run /path/to/cmu150_NA_74.00.324A_update.up
+```
+
+On every run after that (cached):
+
+```sh
+./cmu-sim run
+# or live-mount your mod folder straight into /jci/gui/apps/_openconnect:
+./cmu-sim run --mod ./my-mod --mod-target /jci/gui/apps/_openconnect --scale 1.5
+```
+
+- **Cold boot to Disclaimer:** ~12s (auto-accepted by default) → **5-icon Home Screen in ~15–16s**
+- **Native window controls:** click/drag = touch, Arrows = tilt, Enter = select, Backspace = back, `M`/`N` or mouse wheel = Commander Knob CW/CCW, `H` = Home, `F12` = save PNG screenshot
+- **Headless / CI screenshot:** `./cmu-sim run --headless --screenshot homescreen.png`
+- **Live CLI input & capture:** `./cmu-sim input key cw`, `./cmu-sim input tap 400 415`, `./cmu-sim screenshot out.png`
+
+## Full-system QEMU mode (`--backend qemu`)
+
+If you also want full ARMv7 kernel emulation and instant VM snapshots (~1.3s resume):
 
 ```sh
 ./cmu-sim build-qemu
-./cmu-sim build-mesa --rootfs /path/to/cmu-rootfs
 ./cmu-sim import --rootfs /path/to/cmu-rootfs --kernel /path/to/zImage
+./cmu-sim run --backend qemu --save-snapshot homescreen.snap --web-port 8080
+./cmu-sim run --backend qemu --snapshot homescreen.snap --web-port 8080
 ```
 
-Boot once and save a live Home Screen snapshot (~62s cold boot), then resume in ~1.3s:
-
-```sh
-./cmu-sim run --save-snapshot homescreen.snap --web-port 8080
-./cmu-sim run --snapshot homescreen.snap --web-port 8080
-```
-
-Hot-push files or run commands inside a running snapshot without rebooting:
+Hot-push files or run commands inside a running full-system snapshot without rebooting:
 
 ```sh
 ./cmu-sim push ./my-mod /jci/gui/apps/_openconnect
@@ -52,10 +73,11 @@ The [GitHub Pages playground](https://aeharding.github.io/open-connect-sim/) run
 
 | Path | Purpose |
 | --- | --- |
-| [cmu_sim/](cmu_sim/) | Python CLI, QEMU runner, QMP/VNC/exec clients, viewer, and `SimHarness` |
-| [qemu/](qemu/) | Custom i.MX6 CMU board, device models, host-blit offload, and WASM build script |
+| [cmu_sim/](cmu_sim/) | Python CLI, lightweight native runner (`native_user.py`), `.up` extractor, QEMU runner, and `SimHarness` |
+| [host/](host/) | Close-to-the-metal native C GLES2/GL host renderer & Wayland/SDL2/X11 window (`cmu-hostgl-native.c`) |
+| [qemu/](qemu/) | Custom static `qemu-arm` self-exec patch, i.MX6 CMU board, device models, and WASM build script |
 | [mesa/](mesa/) | Mesa 18.3.6 Softpipe cross-build recipe and 2D/glyph fast-path patch |
-| [guest/](guest/) | Guest helpers (`hostgl/` GLES2→WebGL2 shim, `cmu-input-bridge`, `cmu-exec-agent`, `cmu-wait-opera`, `cmu-viv2d-fast`, `cmu-fastmem`, `cmu-mmui-nowatchdog`) |
+| [guest/](guest/) | Guest helpers (`cmu-user-compat.c` userns shim, `hostgl/` GLES2 passthrough, `cmu-input-bridge`, `cmu-exec-agent`, `cmu-wait-opera`, `cmu-viv2d-fast`, `cmu-fastmem`, `cmu-mmui-nowatchdog`) |
 | [site/](site/) | Client-side WebAssembly simulator UI published to GitHub Pages |
 | [tests/](tests/) | Host Python, C11/ASan, and guest PTY tests (`python3 -m unittest discover -s tests -v`) |
 | [docs/](docs/) | Architecture, performance benchmarks, CI guide, and verification matrix |

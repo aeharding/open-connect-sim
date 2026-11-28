@@ -34,6 +34,10 @@ class SimPaths:
         return self.firmware_dir / "base-hmi-uncompressed.cpio"
 
     @property
+    def rootfs_dir(self) -> Path:
+        return self.firmware_dir / "rootfs"
+
+    @property
     def kernel(self) -> Path:
         return self.firmware_dir / "zImage"
 
@@ -59,6 +63,20 @@ class SimPaths:
         if env:
             return Path(env).expanduser().resolve()
         return self.state_dir / "qemu" / "qemu-system-arm"
+
+    @property
+    def qemu_user_bin(self) -> Path:
+        env = os.environ.get("CMU_SIM_QEMU_USER")
+        if env:
+            return Path(env).expanduser().resolve()
+        return self.state_dir / "qemu" / "qemu-arm"
+
+    @property
+    def hostgl_bin(self) -> Path:
+        env = os.environ.get("CMU_SIM_HOSTGL")
+        if env:
+            return Path(env).expanduser().resolve()
+        return self.state_dir / "host" / "cmu-hostgl-native"
 
     @property
     def qemu_data_dir(self) -> Path:

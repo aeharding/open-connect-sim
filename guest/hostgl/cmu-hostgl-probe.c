@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -12,6 +13,11 @@
 
 int main(void)
 {
+    const char *sock = getenv("CMU_HOSTGL_SOCK");
+    if (!sock || !sock[0]) sock = "/tmp/cmu-hostgl.sock";
+    if (access(sock, F_OK) == 0) {
+        return 0;
+    }
     int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
     if (fd < 0) return 1;
     void *m = mmap(NULL, CMU_HGL_MMIO_SIZE, PROT_READ, MAP_SHARED, fd, CMU_HGL_PHYS_ADDR);

@@ -1,0 +1,98 @@
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -8805,9 +8805,95 @@
+     if (is_proc_myself(p, "exe")) {
+         exe = exec_path;
+     }
++    const char *self_exec = getenv("CMU_QEMU_SELF_EXEC");
++    if (self_exec && self_exec[0] == '/' && !is_execveat && strcmp(exe, self_exec) != 0) {
++        int efd = open(exe, O_RDONLY | O_CLOEXEC);
++        if (efd >= 0 && access(exe, X_OK) == 0) {
++            unsigned char hdr[160];
++            ssize_t nr = read(efd, hdr, sizeof(hdr) - 1);
++            close(efd);
++            if (nr >= 20 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
++                hdr[4] == 1 && hdr[18] == 40 && hdr[19] == 0) {
++                /* 32-bit ARM ELF: transparently re-exec via static qemu-arm */
++                char **nargv = g_new0(char *, argc + 5);
++                int k = 0;
++                nargv[k++] = (char *)self_exec;
++                nargv[k++] = (char *)"-0";
++                nargv[k++] = (argp[0] && argp[0][0]) ? argp[0] : (char *)exe;
++                nargv[k++] = (char *)exe;
++                for (int i = 1; i < argc; i++) nargv[k++] = argp[i];
++                nargv[k] = NULL;
++                bool has_se = false;
++                for (int i = 0; i < envc; i++) {
++                    if (strncmp(envp[i], "CMU_QEMU_SELF_EXEC=", 19) == 0) { has_se = true; break; }
++                }
++                char **nenvp = envp;
++                char *se_entry = NULL;
++                if (!has_se) {
++                    se_entry = g_strdup_printf("CMU_QEMU_SELF_EXEC=%s", self_exec);
++                    nenvp = g_new0(char *, envc + 2);
++                    for (int i = 0; i < envc; i++) nenvp[i] = envp[i];
++                    nenvp[envc] = se_entry;
++                }
++                ret = safe_execve(self_exec, nargv, nenvp);
++                g_free(nargv);
++                if (nenvp != envp) { g_free(nenvp); g_free(se_entry); }
++                goto cmu_exec_done;
++            } else if (nr >= 3 && hdr[0] == '#' && hdr[1] == '!') {
++                hdr[nr] = '\0';
++                char *nl = strpbrk((char *)hdr + 2, "\r\n");
++                if (nl) *nl = '\0';
++                char *s = (char *)hdr + 2;
++                while (*s == ' ' || *s == '\t') s++;
++                char *interp = s;
++                while (*s && *s != ' ' && *s != '\t') s++;
++                char *opt = NULL;
++                if (*s) {
++                    *s++ = '\0';
++                    while (*s == ' ' || *s == '\t') s++;
++                    if (*s) {
++                        opt = s;
++                        char *e = opt + strlen(opt);
++                        while (e > opt && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
++                    }
++                }
++                if (interp[0] == '/') {
++                    char **nargv = g_new0(char *, argc + 7);
++                    int k = 0;
++                    nargv[k++] = (char *)self_exec;
++                    nargv[k++] = (char *)"-0";
++                    nargv[k++] = interp;
++                    nargv[k++] = interp;
++                    if (opt && opt[0]) nargv[k++] = opt;
++                    nargv[k++] = (char *)exe;
++                    for (int i = 1; i < argc; i++) nargv[k++] = argp[i];
++                    nargv[k] = NULL;
++                    bool has_se = false;
++                    for (int i = 0; i < envc; i++) {
++                        if (strncmp(envp[i], "CMU_QEMU_SELF_EXEC=", 19) == 0) { has_se = true; break; }
++                    }
++                    char **nenvp = envp;
++                    char *se_entry = NULL;
++                    if (!has_se) {
++                        se_entry = g_strdup_printf("CMU_QEMU_SELF_EXEC=%s", self_exec);
++                        nenvp = g_new0(char *, envc + 2);
++                        for (int i = 0; i < envc; i++) nenvp[i] = envp[i];
++                        nenvp[envc] = se_entry;
++                    }
++                    ret = safe_execve(self_exec, nargv, nenvp);
++                    g_free(nargv);
++                    if (nenvp != envp) { g_free(nenvp); g_free(se_entry); }
++                    goto cmu_exec_done;
++                }
++            }
++        } else if (efd >= 0) {
++            close(efd);
++        }
++    }
+     ret = is_execveat
+         ? safe_execveat(dirfd, exe, argp, envp, flags)
+         : safe_execve(exe, argp, envp);
++cmu_exec_done:
+     ret = get_errno(ret);
+ 
+     unlock_user(p, pathname, 0);

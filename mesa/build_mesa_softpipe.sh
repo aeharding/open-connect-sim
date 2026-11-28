@@ -11,6 +11,7 @@ SRC="$WORK/src"
 PREFIX=/opt/cmu-lab-gl
 STAGE="$WORK/stage"
 JOBS="${JOBS:-$(nproc)}"
+GUEST_HELPERS_ONLY="${GUEST_HELPERS_ONLY:-0}"
 
 rm -rf "$SYSROOT" "$SRC" "$STAGE"
 mkdir -p "$SYSROOT" "$SRC" "$STAGE$PREFIX/lib/pkgconfig" "$STAGE$PREFIX/bin"
@@ -190,6 +191,7 @@ cpu = 'armv7-a'
 endian = 'little'
 EOF
 
+if [ "$GUEST_HELPERS_ONLY" != "1" ]; then
 echo "=== 4. Build libdrm-2.4.97 ==="
 tar -xf "$DL/libdrm-2.4.97.tar.bz2" -C "$SRC"
 (
@@ -227,6 +229,7 @@ PYEOF
   ninja -C build -j"$JOBS"
   DESTDIR="$STAGE" ninja -C build install
 )
+fi
 
 cd "$STAGE$PREFIX/lib"
 [ -f libwayland-egl.so.1 ] && ln -sf libwayland-egl.so.1 libwayland-egl.so.0
@@ -256,6 +259,10 @@ if [ -f /guest_src/cmu-fastmem.c ]; then
     arm-cmu-gcc -O2 -Wall -Wextra -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset -fno-tree-loop-distribute-patterns -shared -fPIC /guest_src/cmu-fastmem.c -ldl -o "$STAGE$PREFIX/lib/libcmu-fastmem.so"
     arm-linux-gnueabi-strip "$STAGE$PREFIX/lib/libcmu-fastmem.so"
 fi
+if [ -f /guest_src/cmu-user-compat.c ]; then
+    arm-cmu-gcc -O2 -Wall -Wextra -shared -fPIC /guest_src/cmu-user-compat.c -lrt -ldl -o "$STAGE$PREFIX/lib/libcmu-user-compat.so"
+    arm-linux-gnueabi-strip "$STAGE$PREFIX/lib/libcmu-user-compat.so"
+fi
 if [ -d /guest_src/hostgl ]; then
     mkdir -p "$STAGE$PREFIX/hostgl"
     arm-cmu-gcc -O2 -Wall -Wextra /guest_src/hostgl/cmu-hostgl-probe.c -o "$STAGE$PREFIX/bin/cmu-hostgl-probe"
@@ -275,7 +282,7 @@ fi
 
 echo "=== 7. Audit ABI (<= GLIBC_2.11, <= GLIBCXX_3.4.14) ==="
 BAD_VER=0
-for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so libcmu-viv2d-fast.so libcmu-fastmem.so dri/swrast_dri.so ../bin/cmu-input-bridge ../bin/cmu-wait-opera ../bin/cmu-exec-agent ../bin/cmu-hostgl-probe ../hostgl/libEGL.so.1 ../hostgl/libGLESv2.so.2 ../hostgl/libwayland-egl.so.0; do
+for f in libEGL.so.1 libGLESv2.so.2 libglapi.so.0 libwayland-egl.so.0 libwayland-client.so.0 libdrm.so.2 libcmu-mmui-nowatchdog.so libcmu-viv2d-fast.so libcmu-fastmem.so libcmu-user-compat.so dri/swrast_dri.so ../bin/cmu-input-bridge ../bin/cmu-wait-opera ../bin/cmu-exec-agent ../bin/cmu-hostgl-probe ../hostgl/libEGL.so.1 ../hostgl/libGLESv2.so.2 ../hostgl/libwayland-egl.so.0; do
     [ -f "$f" ] || continue
     VERS=$(arm-linux-gnueabi-readelf -V "$f" | grep -E 'Name: GLIBC|Name: GLIBCXX|Name: CXXABI|Name: GCC' | sort -u || true)
     if echo "$VERS" | grep -qE 'Name: GLIBC_2\.(1[2-9]|[2-9][0-9])|Name: GLIBCXX_3\.4\.(1[5-9]|[2-9][0-9])'; then
