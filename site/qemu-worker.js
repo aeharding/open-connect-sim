@@ -112,7 +112,10 @@ self.onmessage = async (ev) => {
     postMessage({ type: 'status', phase: 'mounting', text: 'Staging local firmware in memory...' });
     mod.FS.mkdirTree('/guest');
     mod.FS.writeFile('/guest/zImage', new Uint8Array(msg.kernelBuf));
-    mod.FS.writeFile('/guest/initramfs.cpio', new Uint8Array(msg.initrdBuf));
+    const initrdArr = msg.initrdBlob
+      ? new Uint8Array(await msg.initrdBlob.arrayBuffer())
+      : new Uint8Array(msg.initrdBuf);
+    mod.FS.writeFile('/guest/initramfs.cpio', initrdArr);
 
     const args = [
       '-no-user-config',

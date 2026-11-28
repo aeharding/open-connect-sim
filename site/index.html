@@ -37,29 +37,27 @@
 
 <main class="page">
   <section class="loader" aria-label="Firmware">
-    <div class="loader-fields">
+    <div class="loader-primary">
       <label class="file-field">
-        <span class="field-label">Kernel (<code>zImage</code>)</span>
-        <input id="kernelFile" type="file" />
-        <span id="kernelName" class="field-status">Not selected</span>
+        <span class="field-label">Mazda Connect firmware (<code>.up</code>)</span>
+        <input id="upFile" type="file" accept=".up" />
+        <span id="upStatus" class="field-status">Not loaded — files stay locally in your browser</span>
       </label>
-      <label class="file-field">
-        <span class="field-label">Initramfs (<code>initramfs.cpio</code> or <code>.cpio.gz</code>)</span>
-        <input id="initrdFile" type="file" />
-        <span id="initrdName" class="field-status">Not selected</span>
-      </label>
+      <div class="loader-actions">
+        <button type="button" id="bootBtn" class="btn btn-primary" disabled>Boot</button>
+        <button type="button" id="stopBtn" class="btn" disabled>Stop</button>
+        <label class="check">
+          <input id="autoAgree" type="checkbox" checked />
+          <span>Auto-accept Disclaimer</span>
+        </label>
+        <span class="status-inline">
+          <span class="status-dot" id="statusDot"></span>
+          <span id="statusText">Select a Mazda .up firmware file</span>
+        </span>
+      </div>
     </div>
-    <div class="loader-actions">
-      <button type="button" id="bootBtn" class="btn btn-primary" disabled>Boot</button>
-      <button type="button" id="stopBtn" class="btn" disabled>Stop</button>
-      <label class="check">
-        <input id="autoAgree" type="checkbox" checked />
-        <span>Auto-accept Disclaimer</span>
-      </label>
-      <span class="status-inline">
-        <span class="status-dot" id="statusDot"></span>
-        <span id="statusText">Select local firmware files</span>
-      </span>
+    <div id="progressWrap" class="progress-wrap hidden">
+      <div class="progress-track"><div id="progressBar" class="progress-bar"></div></div>
     </div>
     <p id="isolationWarn" class="warn-line hidden">
       Waiting for cross-origin isolation (<code>SharedArrayBuffer</code>). Reload if it does not activate automatically.
@@ -72,7 +70,7 @@
         <canvas id="screen" width="800" height="480"></canvas>
         <div class="display-empty" id="displayEmpty">
           <div class="empty-title">800 × 480</div>
-          <div class="empty-sub">Load local <code>zImage</code> and <code>initramfs.cpio</code> above to boot in WebAssembly.</div>
+          <div class="empty-sub">Drop or select a Mazda <code>.up</code> update package above to boot in WebAssembly.</div>
         </div>
       </div>
       <div class="display-bar">
@@ -112,14 +110,20 @@
   </details>
 
   <details class="drawer">
-    <summary>Preparing firmware files</summary>
+    <summary>Advanced: custom kernel / initramfs</summary>
     <div class="drawer-body">
-      <p>
-        Everything runs locally in your browser via WebAssembly <code>qemu-system-arm</code>; firmware files are cached
-        in IndexedDB and never uploaded. Build a prepared <code>initramfs.cpio</code> once with the CLI:
-      </p>
-      <pre><code>./cmu-sim build-mesa --rootfs /path/to/cmu-rootfs
-./cmu-sim import --rootfs /path/to/cmu-rootfs --kernel /path/to/zImage</code></pre>
+      <div class="loader-fields">
+        <label class="file-field">
+          <span class="field-label">Kernel (<code>zImage</code>)</span>
+          <input id="kernelFile" type="file" />
+          <span id="kernelName" class="field-status">Not selected</span>
+        </label>
+        <label class="file-field">
+          <span class="field-label">Initramfs (<code>initramfs.cpio</code> or <code>.cpio.gz</code>)</span>
+          <input id="initrdFile" type="file" />
+          <span id="initrdName" class="field-status">Not selected</span>
+        </label>
+      </div>
     </div>
   </details>
 </main>

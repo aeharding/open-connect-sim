@@ -46,7 +46,7 @@ with SimHarness.from_snapshot("homescreen.snap", failure_artifact_dir="artifacts
 
 ## Browser WebAssembly
 
-The [GitHub Pages site](https://aeharding.github.io/open-connect-sim/) runs `qemu-system-arm.wasm` entirely inside your browser with no backend server. Drop your own local `zImage` and prepared `initramfs.cpio` (from `cmu-sim`) — files stay in local browser storage and never leave your device. See [docs/GITHUB_PAGES.md](docs/GITHUB_PAGES.md) for details and build instructions (`qemu/build_qemu_wasm.sh`).
+The [GitHub Pages playground](https://aeharding.github.io/open-connect-sim/) runs `qemu-system-arm.wasm` entirely inside your browser with no backend server. Drop a Mazda Connect `.up` firmware package directly onto the page — the browser unpacks it locally, merges the open-source Mesa Softpipe + input overlay, caches it in IndexedDB, and boots in WebAssembly. Files never leave your device. See [docs/GITHUB_PAGES.md](docs/GITHUB_PAGES.md) for details (`qemu/build_qemu_wasm.sh`).
 
 ## Repository layout
 

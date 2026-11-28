@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Client-side controller for the WebAssembly Mazda Connect CMU simulator.
+import { unpackMazdaUp } from './up-unpacker.js';
+
+const upInput = document.getElementById('upFile');
+const upStatusEl = document.getElementById('upStatus');
+const progressWrap = document.getElementById('progressWrap');
+const progressBar = document.getElementById('progressBar');
 const kernelInput = document.getElementById('kernelFile');
 const initrdInput = document.getElementById('initrdFile');
 const kernelNameEl = document.getElementById('kernelName');
@@ -34,7 +40,7 @@ themeToggle.addEventListener('click', () => {
   localStorage.setItem('ocs-theme', next);
 });
 
-// Simple IndexedDB cache so users only pick firmware files once per browser
+// IndexedDB local cache so users only unpack .up once per browser
 const DB_NAME = 'open-connect-sim-fw';
 const STORE = 'files';
 
@@ -83,8 +89,9 @@ function fmtBytes(n) {
   return `${n} B`;
 }
 
-let kernelEntry = null; // { name, buf }
-let initrdEntry = null; // { name, buf }
+let kernelEntry = null; // { name, buf: ArrayBuffer }
+let initrdEntry = null; // { name, blob: Blob }
+let unpacking = false;
 let worker = null;
 let inputCtrl = null;
 let inputData = null;
@@ -102,6 +109,16 @@ function setStatus(state, text) {
   statusText.textContent = text;
 }
 
+function setProgress(pct) {
+  if (pct === null) {
+    progressWrap.classList.add('hidden');
+    progressBar.style.width = '0%';
+  } else {
+    progressWrap.classList.remove('hidden');
+    progressBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  }
+}
+
 function appendLog(line) {
   logLines.push(line);
   if (logLines.length > 400) logLines.shift();
@@ -113,9 +130,10 @@ function appendLog(line) {
 function updateButtons() {
   const isoOk = typeof SharedArrayBuffer === 'function' && window.crossOriginIsolated;
   isolationWarn.classList.toggle('hidden', isoOk);
-  bootBtn.disabled = !isoOk || Boolean(worker) || !kernelEntry || !initrdEntry;
+  bootBtn.disabled = !isoOk || unpacking || Boolean(worker) || !kernelEntry || !initrdEntry;
   stopBtn.disabled = !worker;
-  if (!worker && kernelEntry && initrdEntry && isoOk) {
+  upInput.disabled = unpacking || Boolean(worker);
+  if (!worker && !unpacking && kernelEntry && initrdEntry && isoOk) {
     setStatus('idle', 'Ready to boot');
   }
 }
@@ -146,6 +164,68 @@ function mapCoords(ev) {
   return { x, y };
 }
 
+async function handleUpFile(file) {
+  if (!file || unpacking || worker) return;
+  unpacking = true;
+  updateButtons();
+  setProgress(2);
+  setStatus('idle', 'Unpacking .up firmware...');
+  upStatusEl.textContent = `${file.name} (${fmtBytes(file.size)})`;
+
+  try {
+    const res = await unpackMazdaUp(file, {
+      onProgress: (pct, text) => {
+        setProgress(pct);
+        setStatus('idle', text);
+      },
+    });
+    kernelEntry = { name: `${file.name} (kernel)`, buf: res.kernelBuf };
+    initrdEntry = { name: `${file.name} (rootfs)`, blob: res.initrdBlob };
+    upStatusEl.textContent = `${file.name} — ready (${fmtBytes(res.initrdBlob.size)})`;
+    kernelNameEl.textContent = `Extracted from ${file.name} (${fmtBytes(res.kernelBuf.byteLength)})`;
+    initrdNameEl.textContent = `Built from ${file.name} (${fmtBytes(res.initrdBlob.size)})`;
+    try {
+      await Promise.all([
+        dbPut('kernel', kernelEntry),
+        dbPut('initrd', initrdEntry),
+        dbPut('upName', file.name),
+      ]);
+    } catch (_) {}
+    setProgress(null);
+    setStatus('ok', 'Firmware unpacked — ready to boot');
+  } catch (err) {
+    setProgress(null);
+    const msg = err && err.message ? err.message : String(err);
+    setStatus('err', msg);
+    upStatusEl.textContent = `Failed: ${msg}`;
+  } finally {
+    unpacking = false;
+    updateButtons();
+  }
+}
+
+upInput.addEventListener('change', () => {
+  const f = upInput.files && upInput.files[0];
+  if (f) handleUpFile(f);
+});
+
+// Support drag-and-drop of a .up file directly onto the display area
+const displayFrame = document.getElementById('displayFrame');
+displayFrame.addEventListener('dragover', (ev) => {
+  ev.preventDefault();
+  displayFrame.classList.add('dragover');
+});
+displayFrame.addEventListener('dragleave', () => displayFrame.classList.remove('dragover'));
+displayFrame.addEventListener('drop', (ev) => {
+  ev.preventDefault();
+  displayFrame.classList.remove('dragover');
+  const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+  if (f && f.name.toLowerCase().endsWith('.up')) {
+    handleUpFile(f);
+  }
+});
+
+// Advanced manual inputs
 kernelInput.addEventListener('change', async () => {
   const f = kernelInput.files && kernelInput.files[0];
   if (!f) return;
@@ -159,9 +239,9 @@ kernelInput.addEventListener('change', async () => {
 initrdInput.addEventListener('change', async () => {
   const f = initrdInput.files && initrdInput.files[0];
   if (!f) return;
-  const buf = await f.arrayBuffer();
-  initrdEntry = { name: f.name, buf };
-  initrdNameEl.textContent = `${f.name} (${fmtBytes(buf.byteLength)})`;
+  const blob = new Blob([await f.arrayBuffer()], { type: 'application/octet-stream' });
+  initrdEntry = { name: f.name, blob };
+  initrdNameEl.textContent = `${f.name} (${fmtBytes(blob.size)})`;
   try { await dbPut('initrd', initrdEntry); } catch (_) {}
   updateButtons();
 });
@@ -170,8 +250,10 @@ clearCacheBtn.addEventListener('click', async () => {
   await dbClear().catch(() => {});
   kernelEntry = null;
   initrdEntry = null;
+  upInput.value = '';
   kernelInput.value = '';
   initrdInput.value = '';
+  upStatusEl.textContent = 'Not loaded — files stay locally in your browser';
   kernelNameEl.textContent = 'Not selected';
   initrdNameEl.textContent = 'Not selected';
   setStatus('idle', 'Cached firmware cleared');
@@ -179,11 +261,10 @@ clearCacheBtn.addEventListener('click', async () => {
 });
 
 bootBtn.addEventListener('click', () => {
-  if (worker || !kernelEntry || !initrdEntry) return;
+  if (worker || unpacking || !kernelEntry || !initrdEntry) return;
   logLines.length = 0;
   consoleLogEl.textContent = 'Starting WebAssembly QEMU...\n';
 
-  // 4 KiB lock-free ring buffer: 8-byte header [head, tail] + 4096-byte ring
   const sab = new SharedArrayBuffer(8 + 4096);
   inputCtrl = new Int32Array(sab, 0, 2);
   inputData = new Uint8Array(sab, 8);
@@ -218,20 +299,19 @@ bootBtn.addEventListener('click', () => {
     setStatus('err', `Worker error: ${ev.message || 'failed'}`);
   };
 
-  // Clone buffers before transfer so local cache stays intact for reboots
   const kCopy = kernelEntry.buf.slice(0);
-  const iCopy = initrdEntry.buf.slice(0);
+  const initrdBlob = initrdEntry.blob || new Blob([initrdEntry.buf]);
   worker.postMessage(
     {
       type: 'boot',
       kernelBuf: kCopy,
-      initrdBuf: iCopy,
+      initrdBlob,
       inputSab: sab,
       autoAgree: autoAgreeEl.checked,
       ramMb: 1024,
       cpus: 1,
     },
-    [kCopy, iCopy]
+    [kCopy]
   );
   updateButtons();
 });
@@ -313,14 +393,19 @@ window.addEventListener('keydown', (ev) => {
 // Restore cached firmware from IndexedDB on load
 (async () => {
   try {
-    const [k, i] = await Promise.all([dbGet('kernel'), dbGet('initrd')]);
+    const [k, i, upName] = await Promise.all([dbGet('kernel'), dbGet('initrd'), dbGet('upName')]);
     if (k && k.buf) {
       kernelEntry = k;
       kernelNameEl.textContent = `${k.name} (${fmtBytes(k.buf.byteLength)}, cached)`;
     }
-    if (i && i.buf) {
-      initrdEntry = i;
-      initrdNameEl.textContent = `${i.name} (${fmtBytes(i.buf.byteLength)}, cached)`;
+    if (i && (i.blob || i.buf)) {
+      initrdEntry = i.blob ? i : { name: i.name, blob: new Blob([i.buf]) };
+      initrdNameEl.textContent = `${initrdEntry.name} (${fmtBytes(initrdEntry.blob.size)}, cached)`;
+    }
+    if (kernelEntry && initrdEntry) {
+      upStatusEl.textContent = upName
+        ? `${upName} (cached — ${fmtBytes(initrdEntry.blob.size)})`
+        : `Cached firmware ready (${fmtBytes(initrdEntry.blob.size)})`;
     }
   } catch (_) {}
   updateButtons();
