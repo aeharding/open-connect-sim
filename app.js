@@ -41,7 +41,7 @@ themeToggle.addEventListener('click', () => {
 });
 
 // IndexedDB local cache so users only unpack .up once per browser
-const DB_NAME = 'open-connect-sim-fw-v2';
+const DB_NAME = 'open-connect-sim-fw-v5';
 const STORE = 'files';
 
 function openDb() {
@@ -90,9 +90,12 @@ function fmtBytes(n) {
 }
 
 let kernelEntry = null; // { name, buf: ArrayBuffer }
-let initrdEntry = null; // { name, blob: Blob }
+let initrdEntry = null; // { name, blob: Blob } (boot initrd or full manual initramfs)
+let diskEntry = null;   // { name, blob: Blob } (optional ext2 rootfs SD image)
 let unpacking = false;
 let worker = null;
+let glCanvasEl = null;
+let glActive = false;
 let inputCtrl = null;
 let inputData = null;
 let ringMask = 0;
@@ -181,13 +184,15 @@ async function handleUpFile(file) {
     });
     kernelEntry = { name: `${file.name} (kernel)`, buf: res.kernelBuf };
     initrdEntry = { name: `${file.name} (rootfs)`, blob: res.initrdBlob };
-    upStatusEl.textContent = `${file.name} — ready (${fmtBytes(res.initrdBlob.size)})`;
+    diskEntry = null;
+    upStatusEl.textContent = `${file.name} — ready (${fmtBytes(res.initrdBlob.size)} rootfs, WebGL2 HostGL)`;
     kernelNameEl.textContent = `Extracted from ${file.name} (${fmtBytes(res.kernelBuf.byteLength)})`;
-    initrdNameEl.textContent = `Built from ${file.name} (${fmtBytes(res.initrdBlob.size)})`;
+    initrdNameEl.textContent = `Extracted from ${file.name} (${fmtBytes(res.initrdBlob.size)})`;
     try {
       await Promise.all([
         dbPut('kernel', kernelEntry),
         dbPut('initrd', initrdEntry),
+        dbPut('disk', null),
         dbPut('upName', file.name),
       ]);
     } catch (_) {}
@@ -241,8 +246,9 @@ initrdInput.addEventListener('change', async () => {
   if (!f) return;
   const blob = new Blob([await f.arrayBuffer()], { type: 'application/octet-stream' });
   initrdEntry = { name: f.name, blob };
+  diskEntry = null;
   initrdNameEl.textContent = `${f.name} (${fmtBytes(blob.size)})`;
-  try { await dbPut('initrd', initrdEntry); } catch (_) {}
+  try { await Promise.all([dbPut('initrd', initrdEntry), dbPut('disk', null)]); } catch (_) {}
   updateButtons();
 });
 
@@ -250,6 +256,7 @@ clearCacheBtn.addEventListener('click', async () => {
   await dbClear().catch(() => {});
   kernelEntry = null;
   initrdEntry = null;
+  diskEntry = null;
   upInput.value = '';
   kernelInput.value = '';
   initrdInput.value = '';
@@ -271,13 +278,55 @@ bootBtn.addEventListener('click', () => {
   ringMask = inputData.length - 1;
 
   worker = new Worker('./qemu-worker.js', { type: 'module' });
+  glActive = false;
+  if (glCanvasEl) { glCanvasEl.remove(); glCanvasEl = null; }
+  let offscreen = null;
+  if (typeof HTMLCanvasElement.prototype.transferControlToOffscreen === 'function') {
+    glCanvasEl = document.createElement('canvas');
+    glCanvasEl.width = 800;
+    glCanvasEl.height = 480;
+    glCanvasEl.className = 'gl-screen hidden';
+    displayFrame.insertBefore(glCanvasEl, displayEmpty);
+    try {
+      offscreen = glCanvasEl.transferControlToOffscreen();
+    } catch (_) {
+      glCanvasEl.remove();
+      glCanvasEl = null;
+      offscreen = null;
+    }
+  }
   worker.onmessage = (ev) => {
     const m = ev.data;
     if (m.type === 'status') {
       setStatus(m.phase === 'running' ? 'ok' : 'idle', m.text);
     } else if (m.type === 'log') {
       appendLog(m.line);
+    } else if (m.type === 'gl_frame') {
+      if (!glActive && glCanvasEl) {
+        glActive = true;
+        glCanvasEl.classList.remove('hidden');
+      }
+      displayEmpty.classList.add('hidden');
+      shotBtn.disabled = false;
+      setStatus('ok', 'Running in browser (WebGL2)');
+      frames++;
+      const now = performance.now();
+      if (now - lastFpsTs >= 1000) {
+        fpsEl.textContent = `${(frames * 1000 / (now - lastFpsTs)).toFixed(1)} fps`;
+        frames = 0;
+        lastFpsTs = now;
+      }
+    } else if (m.type === 'screenshot_blob' && m.blob) {
+      const url = URL.createObjectURL(m.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cmu-browser-${Date.now()}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
     } else if (m.type === 'frame') {
+      if (glActive) return;
       const img = new ImageData(new Uint8ClampedArray(m.rgba), m.width, m.height);
       ctx.putImageData(img, 0, 0);
       displayEmpty.classList.add('hidden');
@@ -301,17 +350,22 @@ bootBtn.addEventListener('click', () => {
 
   const kCopy = kernelEntry.buf.slice(0);
   const initrdBlob = initrdEntry.blob || new Blob([initrdEntry.buf]);
+  const rootfsExt2Blob = diskEntry && diskEntry.blob ? diskEntry.blob : null;
+  const transfers = [kCopy];
+  if (offscreen) transfers.push(offscreen);
   worker.postMessage(
     {
       type: 'boot',
       kernelBuf: kCopy,
       initrdBlob,
+      rootfsExt2Blob,
+      glCanvas: offscreen,
       inputSab: sab,
       autoAgree: autoAgreeEl.checked,
       ramMb: 1024,
       cpus: 1,
     },
-    [kCopy]
+    transfers
   );
   updateButtons();
 });
@@ -320,6 +374,8 @@ stopBtn.addEventListener('click', () => {
   if (!worker) return;
   worker.terminate();
   worker = null;
+  if (glCanvasEl) { glCanvasEl.remove(); glCanvasEl = null; }
+  glActive = false;
   inputCtrl = null;
   inputData = null;
   displayEmpty.classList.remove('hidden');
@@ -334,6 +390,10 @@ document.querySelectorAll('[data-key]').forEach((btn) => {
 });
 
 shotBtn.addEventListener('click', () => {
+  if (glActive && worker) {
+    worker.postMessage({ type: 'screenshot' });
+    return;
+  }
   canvas.toBlob((blob) => {
     if (!blob) return;
     const url = URL.createObjectURL(blob);
@@ -393,7 +453,7 @@ window.addEventListener('keydown', (ev) => {
 // Restore cached firmware from IndexedDB on load
 (async () => {
   try {
-    const [k, i, upName] = await Promise.all([dbGet('kernel'), dbGet('initrd'), dbGet('upName')]);
+    const [k, i, d, upName] = await Promise.all([dbGet('kernel'), dbGet('initrd'), dbGet('disk'), dbGet('upName')]);
     if (k && k.buf) {
       kernelEntry = k;
       kernelNameEl.textContent = `${k.name} (${fmtBytes(k.buf.byteLength)}, cached)`;
@@ -402,10 +462,14 @@ window.addEventListener('keydown', (ev) => {
       initrdEntry = i.blob ? i : { name: i.name, blob: new Blob([i.buf]) };
       initrdNameEl.textContent = `${initrdEntry.name} (${fmtBytes(initrdEntry.blob.size)}, cached)`;
     }
+    if (d && d.blob) {
+      diskEntry = d;
+    }
     if (kernelEntry && initrdEntry) {
+      const sz = diskEntry ? fmtBytes(diskEntry.blob.size) + ' ext2' : fmtBytes(initrdEntry.blob.size);
       upStatusEl.textContent = upName
-        ? `${upName} (cached — ${fmtBytes(initrdEntry.blob.size)})`
-        : `Cached firmware ready (${fmtBytes(initrdEntry.blob.size)})`;
+        ? `${upName} (cached — ${sz})`
+        : `Cached firmware ready (${sz})`;
     }
   } catch (_) {}
   updateButtons();

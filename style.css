@@ -261,6 +261,14 @@ code {
   user-select: none;
   touch-action: none;
 }
+.gl-screen {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
 .display-empty {
   position: absolute;
   inset: 0;

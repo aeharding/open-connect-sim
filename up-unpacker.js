@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Client-side streaming Mazda Connect .up firmware unpacker -> (zImage, initramfs.cpio Blob).
+// Client-side streaming Mazda Connect .up firmware unpacker ->
+//   (zImage, lean uncompressed initramfs.cpio + open-source HostGL/Mesa overlay).
 // Reads only the ZIP Central Directory, kernel entry, and rootfs.tar.gz via File.slice().
 
 const DEFAULT_UP_PASSWORDS = ['5X/9vAVhovyU2ygK'];
@@ -8,7 +9,7 @@ const PRUNE_PREFIXES = [
   'jci/nng',
   'jci/vr',
   'jci/vui',
-  'jci/bteca/prompts',
+  'jci/bteca',
   'jci/fonts/JP',
   'jci/fonts/CHN',
   'jci/fonts/navi',
@@ -17,30 +18,38 @@ const PRUNE_PREFIXES = [
   'jci/vbs',
   'jci/radio',
   'jci/cdrp',
+  'jci/carplay',
+  'jci/dsp',
+  'jci/ira',
+  'jci/jvmm',
+  'jci/nms',
+  'jci/msg',
   'jci/am/48KStereo-1KLeft-2KRight.wav',
   'jci/lib/libve.so',
   'jci/lib/libvocon3200_asr.so',
   'jci/lib/libvocon3200_pron.so',
+  'jci/lib/libvoconservice.so',
+  'jci/lib/libbluego.so',
+  'jci/lib/libjciira_core.so',
+  'jci/lib/libjcistitcherservice.so',
   'jci/opera/DEMO',
   'jci/gui/common/images/intro',
-  'jci/gui/apps/emnavi',
-  'jci/gui/apps/vdt',
-  'jci/gui/apps/ecoenergy',
-  'jci/gui/apps/hdtrafficimage',
-  'jci/gui/apps/siriusxm',
-  'jci/gui/apps/satradio',
-  'jci/gui/apps/stitcher',
-  'jci/gui/apps/aharadio',
-  'jci/gui/apps/pandora',
-  'jci/gui/apps/dab',
   'usr/lib/gstreamer-0.10',
   'usr/lib/imx-mm',
   'usr/lib/libavcodec.so.54.86.100',
+  'usr/lib/libavformat.so.54.59.106',
+  'usr/lib/libCLC.so',
+  'usr/lib/librace_interface.so',
+  'usr/lib/libvorbisenc.so.2.0.9',
+  'usr/lib/libopus.so.0.5.1',
+  'usr/lib/libsamplerate.so.0.1.7',
+  'usr/lib/libprotoc.so.7.0.0',
   'usr/share/i18n',
   'usr/share/locale',
   'usr/share/zoneinfo',
   'usr/share/doc',
   'usr/share/man',
+  'usr/share/sounds',
 ];
 
 const WLXS_SHA256 = '36c5ea2425ce4f3a018dc4c84fa457ca9865e28b12bc71a1fffd3eb325eefb89';
@@ -344,7 +353,7 @@ function buildLeanSmConf(xmlText, operaSettleSec = 2) {
     retry_count: '0',
     exit_allowed: 'yes',
     started_after_exit_allowed: 'yes',
-    args: `300 /tmp/opera_ready_flag ${operaSettleSec}`,
+    args: `420 /tmp/opera_ready_flag ${operaSettleSec}`,
   })) {
     gate.setAttribute(k, v);
   }
@@ -407,6 +416,9 @@ function buildLeanSmConf(xmlText, operaSettleSec = 2) {
   for (const [name, { el }] of svcMap.entries()) {
     el.setAttribute('reset_board', 'no');
     el.setAttribute('affinity_mask', '0x03');
+    if (keep.has(name) && el.getAttribute('type') === 'jci_service') {
+      el.setAttribute('retry_count', '5');
+    }
     if (name === 'Opera') {
       el.setAttribute('path', '/opt/cmu-lab-gl/bin/opera-lab-wrapper.sh');
     } else if (name === 'jciMMUI') {
@@ -691,7 +703,7 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
     await new Response(ovResp.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
   );
 
-  report(16, 'Unpacking rootfs.tar.gz in browser...');
+  report(16, 'Streaming firmware rootfs into lean initramfs...');
   let lastReportTs = 0;
   let tarStream = await openDecryptedGunzipStream(file, rootfsEntry, activePwd, (read, total) => {
     const now = performance.now();
@@ -700,7 +712,7 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
       const pct = 16 + Math.round((read / total) * 78);
       const mb = (read / (1024 * 1024)).toFixed(0);
       const totMb = (total / (1024 * 1024)).toFixed(0);
-      report(pct, `Unpacking rootfs (${mb} / ${totMb} MiB)...`);
+      report(pct, `Unpacking firmware (${mb} / ${totMb} MiB)...`);
     }
   });
   // e0000000001.dat.gz is gzip-wrapped rootfs.tar.gz (double gzip)
@@ -708,7 +720,7 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
 
   const br = new StreamByteReader(tarStream);
   const cpio = new CpioWriter();
-  const seenDirs = new Set();
+  const seenTop = new Set();
   let nextLongName = null;
   let nextLongLink = null;
   let wlxsPatched = false;
@@ -719,7 +731,6 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
   while (true) {
     const hdr = await br.readExact(512);
     if (!hdr) break;
-    // Check for all-zero EOF block
     let allZero = true;
     for (let i = 0; i < 512; i++) {
       if (hdr[i] !== 0) { allZero = false; break; }
@@ -778,18 +789,16 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
 
     if (typeFlag === '5') {
       if (size + pad > 0) await br.skip(size + pad);
-      if (!seenDirs.has(rel)) {
-        seenDirs.add(rel);
-        cpio.addEntry(rel, 0o040000 | (mode || 0o755), uid, gid, mtime, null);
-      }
+      seenTop.add(rel);
+      cpio.addEntry(rel, 0o040000 | (mode || 0o755), uid, gid, mtime, null);
     } else if (typeFlag === '2') {
       if (size + pad > 0) await br.skip(size + pad);
-      const targetBytes = textEnc.encode(linkName);
-      cpio.addEntry(rel, 0o120000 | 0o777, uid, gid, mtime, targetBytes);
-      seenDirs.add(rel);
+      seenTop.add(rel);
+      cpio.addEntry(rel, 0o120777, uid, gid, mtime, textEnc.encode(linkName));
     } else if (typeFlag === '0' || typeFlag === '\0') {
       let data = size > 0 ? await br.readExact(size) : new Uint8Array(0);
       if (pad) await br.skip(pad);
+
       if (rel === 'usr/lib/libwlxs-viv-output.so') {
         const res = await maybePatchWlxs(data);
         data = res.bytes;
@@ -801,16 +810,10 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
         data = textEnc.encode(buildLeanSmConf(textDec.decode(data), 2));
         sawSmConf = true;
       } else if (rel === 'jci/integration/config-mfg-bak/passwd') {
-        if (!seenDirs.has('config-mfg')) {
-          seenDirs.add('config-mfg');
-          cpio.addEntry('config-mfg', 0o040755, 0, 0, 0, null);
-        }
+        cpio.addEntry('config-mfg', 0o040755, 0, 0, mtime, null);
         cpio.addEntry('config-mfg/passwd', 0o100644, 0, 0, mtime, data);
       } else if (rel === 'jci/integration/config-mfg-bak/fgsn.dat') {
-        if (!seenDirs.has('config-mfg')) {
-          seenDirs.add('config-mfg');
-          cpio.addEntry('config-mfg', 0o040755, 0, 0, 0, null);
-        }
+        cpio.addEntry('config-mfg', 0o040755, 0, 0, mtime, null);
         cpio.addEntry('config-mfg/fgsn.dat', 0o100644, 0, 0, mtime, data);
       }
       cpio.addEntry(rel, 0o100000 | (mode || 0o644), uid, gid, mtime, data);
@@ -825,7 +828,7 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
   }
 
   for (const d of ['proc', 'sys', 'dev', 'tmp', 'mnt', 'var', 'data', 'data_persist']) {
-    if (!seenDirs.has(d)) {
+    if (!seenTop.has(d)) {
       cpio.addEntry(d, 0o040755, 0, 0, 0, null);
     }
   }
@@ -833,12 +836,11 @@ export async function unpackMazdaUp(file, { password, onProgress } = {}) {
     cpio.addEntry('etc/cmu-sim-wlxs-cpu2d', 0o100644, 0, 0, 0, textEnc.encode('1\n'));
   }
 
-  report(96, 'Finalizing bootable initramfs...');
+  report(96, 'Appending open-source HostGL & Mesa overlay...');
   const baseSlabs = cpio.finish();
-  baseSlabs.push(overlayCpio);
-  const initrdBlob = new Blob(baseSlabs, { type: 'application/octet-stream' });
+  const initrdBlob = new Blob([...baseSlabs, overlayCpio], { type: 'application/octet-stream' });
 
-  report(100, `Ready (${fileCount} files unpacked)`);
+  report(100, `Ready (${fileCount} files)`);
   return {
     kernelBuf: kernelBuf.buffer,
     initrdBlob,

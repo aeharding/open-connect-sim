@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Dedicated Web Worker running qemu-system-arm.wasm 100% client-side in the browser.
 import createQemuArm from './wasm/qemu-system-arm.js';
+import { WebGL2HostRenderer } from './webgl2-host.js';
 
-const KERNEL_CMDLINE =
+const KERNEL_CMDLINE_BASE =
   'console=ttymxc1,115200 lpj=8495104 ldb=sin0 loglevel=3 quiet ' +
-  'usbcore.authorized_default=0 panic=0 mxc_vpu_mempool.max_instances=3 ' +
-  'rdinit=/cmu-sim-init';
+  'usbcore.authorized_default=0 panic=0 mxc_vpu_mempool.max_instances=3 ';
 
 let inputCtrl = null; // Int32Array [head, tail]
 let inputData = null; // Uint8Array [ringSize]
@@ -14,6 +14,8 @@ let autoAgree = true;
 let agreeSent = false;
 let lineBuf = '';
 let running = false;
+let glRenderer = null;
+let glCanvas = null;
 
 function pushInputLocal(str) {
   if (!inputCtrl || !inputData) return;
@@ -65,10 +67,30 @@ function emitLog(text, isErr = false) {
 
 self.onmessage = async (ev) => {
   const msg = ev.data;
-  if (!msg || msg.type !== 'boot' || running) return;
+  if (!msg) return;
+  if (msg.type === 'screenshot' && glCanvas && typeof glCanvas.convertToBlob === 'function') {
+    try {
+      const blob = await glCanvas.convertToBlob({ type: 'image/png' });
+      postMessage({ type: 'screenshot_blob', blob });
+    } catch (_) {}
+    return;
+  }
+  if (msg.type !== 'boot' || running) return;
   running = true;
   agreeSent = false;
   autoAgree = Boolean(msg.autoAgree);
+
+  if (msg.glCanvas) {
+    glCanvas = msg.glCanvas;
+    try {
+      glRenderer = new WebGL2HostRenderer(glCanvas, (swapCount) => {
+        postMessage({ type: 'gl_frame', swapCount });
+      });
+    } catch (err) {
+      glRenderer = null;
+      postMessage({ type: 'log', line: `[browser] WebGL2 unavailable, falling back to Mesa Softpipe (${err.message})` });
+    }
+  }
 
   inputCtrl = new Int32Array(msg.inputSab, 0, 2);
   inputData = new Uint8Array(msg.inputSab, 8);
@@ -83,7 +105,32 @@ self.onmessage = async (ev) => {
       locateFile: (path) => `./wasm/${path}`,
       print: (s) => emitLog(String(s) + '\n', false),
       printErr: (s) => emitLog(String(s) + '\n', true),
+      getCmuHostGlCaps() {
+        return glRenderer ? 3 : 0; // CAP_PRESENT | CAP_DIRECT_CANVAS
+      },
+      onCmuGlSubmit(cmdPtr, cmdLen, respPtr, respCap, flags) {
+        if (!glRenderer) return -1;
+        try {
+          const heap = getHeapU8();
+          // Copy out of SharedArrayBuffer WASM heap so TextDecoder & WebGL2 APIs never reject shared views
+          const cmdU8 = heap.slice(cmdPtr, cmdPtr + cmdLen);
+          const respTmp = respPtr && respCap > 0 ? new Uint8Array(respCap) : null;
+          const respLen = glRenderer.executeBatch(cmdU8, respTmp);
+          if (respLen > 0 && respTmp) {
+            heap.set(respTmp.subarray(0, respLen), respPtr);
+          }
+          if (glRenderer.swapCount === 1 && (flags & 1)) {
+            postMessage({ type: 'log', line: `[browser] WebGL2 HostGL first frame presented (${cmdLen}B batch)` });
+          }
+          return respLen;
+        } catch (err) {
+          postMessage({ type: 'log', line: `[HostGL error] ${err && err.message ? err.message : String(err)}` });
+          return -1;
+        }
+      },
       onCmuFrame(ptr, w, h) {
+        // When WebGL2 HostGL is actively presenting Opera frames, suppress fb0 overwrites
+        if (glRenderer && glRenderer.swapCount > 0) return;
         const bytes = w * h * 4;
         const copy = getHeapU8().slice(ptr, ptr + bytes);
         postMessage(
@@ -117,13 +164,26 @@ self.onmessage = async (ev) => {
       : new Uint8Array(msg.initrdBuf);
     mod.FS.writeFile('/guest/initramfs.cpio', initrdArr);
 
+    const useBlockRoot = Boolean(msg.rootfsExt2Blob);
+    if (useBlockRoot) {
+      const ext2Arr = new Uint8Array(await msg.rootfsExt2Blob.arrayBuffer());
+      mod.FS.writeFile('/guest/rootfs.ext2', ext2Arr);
+      // QEMU sd-card requires power-of-2 backing size (e.g., 512 MiB)
+      let pow2 = 4 * 1024 * 1024;
+      while (pow2 < ext2Arr.byteLength) pow2 *= 2;
+      if (pow2 > ext2Arr.byteLength) {
+        mod.FS.truncate('/guest/rootfs.ext2', pow2);
+      }
+    }
+
     const args = [
       '-no-user-config',
       '-nodefaults',
       '-M', 'cmu150-ui-console-lab-v1',
       '-m', String(msg.ramMb || 1024),
       '-smp', String(msg.cpus || 1),
-      '-accel', 'tcg,thread=single',
+      '-accel', 'tcg,thread=single,tb-size=64',
+      '-icount', 'shift=3,sleep=on',
       '-display', 'none',
       '-monitor', 'none',
       '-serial', 'null',
@@ -133,8 +193,14 @@ self.onmessage = async (ev) => {
       '-nic', 'none',
       '-kernel', '/guest/zImage',
       '-initrd', '/guest/initramfs.cpio',
-      '-append', KERNEL_CMDLINE,
+      '-append', KERNEL_CMDLINE_BASE + (useBlockRoot ? 'rdinit=/init' : 'rdinit=/cmu-sim-init'),
     ];
+    if (useBlockRoot) {
+      args.push(
+        '-drive',
+        'if=sd,index=0,format=raw,file=/guest/rootfs.ext2,file.locking=off,cache=unsafe'
+      );
+    }
     if (msg.snapshotBuf) {
       mod.FS.writeFile('/guest/snapshot.in', new Uint8Array(msg.snapshotBuf));
       args.push('-incoming', 'file:/guest/snapshot.in');
