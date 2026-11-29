@@ -240,6 +240,7 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
         el.set("affinity_mask", "0x03")
         if name == "Opera":
             el.set("path", "/opt/cmu-lab-gl/bin/opera-lab-wrapper.sh")
+            el.set("retry_count", "5")
         elif name == "jciMMUI":
             el.set("retry_count", "20")
         elif name == "audio_manager":
