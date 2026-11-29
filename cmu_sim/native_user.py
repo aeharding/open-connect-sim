@@ -615,6 +615,7 @@ class NativeSession:
 
         boot_gen = self._boot_gen
         tapped = False
+        gui_apps_ready = False
         quicktranlogo_fallback_started = False
         client = NativeControlClient(self.ctrl_sock, timeout=5.0)
 
@@ -632,8 +633,9 @@ class NativeSession:
         def on_quicktranlogo_home_fallback() -> None:
             # When Info-level syslog is suppressed (e.g. Open Connect base=1 startup
             # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced, but
-            # SM still emits a Warn line when jciMMUI stops quicktranlogo at the exact
-            # Disclaimer -> HomeScreen transition (~0.85s before crossfade finishes).
+            # syssettingsApp.js still emits "Update clock time:" at Warn level once
+            # GuiFramework initializes apps, followed 2-5s later by SM's Warn line when
+            # jciMMUI stops quicktranlogo at the Disclaimer -> HomeScreen transition.
             time.sleep(1.8)
             if self._stop_ev.is_set() or self._boot_gen != boot_gen or self._home_ev.is_set():
                 return
@@ -644,7 +646,7 @@ class NativeSession:
             self._home_ev.set()
 
         def loop() -> None:
-            nonlocal tapped, quicktranlogo_fallback_started
+            nonlocal tapped, gui_apps_ready, quicktranlogo_fallback_started
             while not self._stop_ev.is_set() and self._boot_gen == boot_gen:
                 try:
                     raw = s.recv(4096)
@@ -662,7 +664,10 @@ class NativeSession:
                         print(f"[+{dt:.2f}s] [syslog] {line}", flush=True)
                 if "SYSTEM_NormalState" in line and "StateEnter" in line:
                     print(f"[+{dt:.2f}s] SYSTEM_NormalState reached", flush=True)
+                elif "Update clock time:" in line:
+                    gui_apps_ready = True
                 elif "template transition complete for Dialog3Tmplt1" in line:
+                    gui_apps_ready = True
                     if self.disclaimer_sec is None:
                         self.disclaimer_sec = dt
                     print(f"[+{dt:.2f}s] Disclaimer screen ready", flush=True)
@@ -670,13 +675,15 @@ class NativeSession:
                         tapped = True
                         threading.Thread(target=on_disclaimer, daemon=True).start()
                 elif "template transition complete for MainMenuTmplt1" in line:
+                    gui_apps_ready = True
                     if self.home_sec is None:
                         self.home_sec = dt
                     if not self._home_ev.is_set():
                         print(f"[+{dt:.2f}s] Mazda Connect Home Screen ready!", flush=True)
                         self._home_ev.set()
                 elif (
-                    "Tried to stop a service (quicktranlogo) that is already stopped" in line
+                    gui_apps_ready
+                    and "Tried to stop a service (quicktranlogo) that is already stopped" in line
                     and not quicktranlogo_fallback_started
                     and not self._home_ev.is_set()
                 ):
@@ -911,8 +918,9 @@ class NativeSession:
             f"rc=$?; "
             f"if [ $rc -eq 0 ] && [ -f /tmp/open-connect/feature/runtime.js ]; then "
             f"dbus-send --address=unix:path=/tmp/dbus_hmi_socket --type=method_call "
+            f"--print-reply --reply-timeout=5000 "
             f"--dest=com.jci.OPERA_IHU_PRIMARY /com/jci/OPERA_IHU_PRIMARY "
-            f"com.jci.opera_IHU_PRIMARY.Navigate \"string:{usbaudio_js}\" >/dev/null 2>&1 || true; "
+            f"com.jci.opera_IHU_PRIMARY.Navigate \"string:{usbaudio_js}\" >/dev/null || rc=$?; "
             f"fi; "
             f"exit $rc"
         )
