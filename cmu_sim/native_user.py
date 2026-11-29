@@ -20,14 +20,21 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from .overlay import AUDIO_STUB_TEMPLATE, build_lean_sm_conf, patch_compositor_conf
+from .exec_client import ExecAgentClient, ExecResult
+from .overlay import (
+    AUDIO_STUB_TEMPLATE,
+    TRANLOGO_STUB_TEMPLATE,
+    build_lean_sm_conf,
+    patch_compositor_conf,
+)
 from .paths import SimPaths, repo_root
-from .usb import DEFAULT_USB_SLOT, UsbManager, UsbSlotState, parse_usb_spec
+from .usb import DEFAULT_USB_SLOT, UsbManager, UsbSlotState, parse_usb_spec, validate_usb_slot
 from .viewer import LogRingBuffer, start_viewer_server
 
 NATIVE_OPERA_WRAPPER = """#!/bin/sh
@@ -84,6 +91,10 @@ export WAYLAND_IVI_SURFACE_ID=2
 echo "export JCI_SERVICE_BUS=$JCI_SERVICE_BUS JCI_HMI_BUS=$JCI_HMI_BUS" > /tmp/dbus.env
 echo "$JCI_HMI_BUS" > /tmp/var/run/dbus/v4lcapture.address
 
+if [ -x /opt/cmu-lab-gl/bin/cmu-exec-agent ]; then
+    LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so /opt/cmu-lab-gl/bin/cmu-exec-agent unix:/tmp/cmu-exec.sock >/tmp/exec-agent.log 2>&1 &
+fi
+
 echo "CMU_SIM_BOOT stage=dbus_start"
 LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so /usr/bin/dbus-daemon --fork --config-file=/etc/dbus-1/hmi.conf
 LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so /usr/bin/dbus-daemon --fork --config-file=/etc/dbus-1/service.conf
@@ -97,12 +108,50 @@ while [ ! -S /tmp/wayland-0 ] && [ $i -lt 80 ]; do
 done
 echo "CMU_SIM_BOOT stage=wayland_ready polls=$i"
 
+SMCFG_NORMALMODE=/jci/sm/sm.conf
+SMCFG_WCPMODE=/jci/sm/sm_WCP.conf
+if /bin/busybox grep -q "open-connect-boot-select" /usr/bin/autostart 2>/dev/null; then
+    /bin/busybox awk '
+        /# Open Connect: one native worker/ { in_blk=1 }
+        in_blk {
+            if (/get_board_type\\.sh/) exit
+            if (/\\. \\/jci\\/scripts\\/start_normal_mode\\.sh/) next
+            if (/\\/jci\\/jci -b=libjci\\.so/) next
+            if (/^[ \\t]*sleep 1[ \\t]*$/) next
+            print
+        }
+    ' /usr/bin/autostart > /tmp/.cmu-oc-hook.sh
+    if [ -s /tmp/.cmu-oc-hook.sh ]; then
+        . /tmp/.cmu-oc-hook.sh
+        echo "CMU_SIM_BOOT stage=oc_hook_done oc_result=${oc_result:-none} smcfg=$SMCFG_NORMALMODE"
+    fi
+fi
+
+/jci/scripts/get_board_type.sh >/dev/null 2>&1
+if [ $? -eq 2 ]; then
+    SMCFG_SELECTED="$SMCFG_WCPMODE"
+else
+    SMCFG_SELECTED="$SMCFG_NORMALMODE"
+fi
+echo "$SMCFG_SELECTED" > /tmp/.cmu-sm-src
+echo "CMU_SIM_BOOT stage=sm_cfg_req src=$SMCFG_SELECTED"
+i=0
+while [ ! -f /tmp/.cmu-sm-cfg-ready ] && [ $i -lt 100 ]; do
+    /bin/busybox usleep 50000
+    i=$((i + 1))
+done
+if [ -f /tmp/.cmu-sim-sm.conf ]; then
+    SMCFG_RUN=/tmp/.cmu-sim-sm.conf
+else
+    SMCFG_RUN=/tmp/.cmu-default-sm.conf
+fi
+
 LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so /jci/lvds/lvds_service >/tmp/lvds.log 2>&1 &
 echo $! > /tmp/lvds_service.pid
 /bin/busybox sleep 999999 &
 echo $! > /tmp/vim_app.pid
-LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so:/opt/cmu-lab-gl/lib/libcmu-mmui-nowatchdog.so /jci/sm/sm -f /jci/sm/sm.conf -e /tmp/smevents.txt &
-echo "CMU_SIM_BOOT stage=sm_launched"
+LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so:/opt/cmu-lab-gl/lib/libcmu-mmui-nowatchdog.so /jci/sm/sm -f "$SMCFG_RUN" -e /tmp/smevents.txt &
+echo "CMU_SIM_BOOT stage=sm_launched smcfg=$SMCFG_RUN"
 
 while true; do
     /bin/busybox sleep 60
@@ -248,6 +297,8 @@ class NativeConfig:
     opera_settle_sec: int = 1
     timeout_sec: Optional[float] = None
     screenshot_out: Optional[Path] = None
+    writable_rootfs: bool = True
+    board_wcp: bool = False
     verbose: bool = False
 
 
@@ -262,16 +313,25 @@ class NativeSession:
         self.guest_tmp = self.run_dir / "guest_tmp"
         self.cfg_dir = self.run_dir / "cfg"
         self.opt_stage = self.run_dir / "opt_cmu_lab_gl"
+        self.persist_dir = self.run_dir / "persist"
+        self.persist_data = self.persist_dir / "data_persist"
+        self.persist_nvram = self.persist_dir / "nvram"
+        self.rw_usr_bin = self.persist_dir / "usr_bin"
+        self.rw_etc_ssh = self.persist_dir / "etc_ssh"
         self.ctrl_sock = self.control_dir / "ctrl.sock"
         self.gl_sock = self.guest_tmp / "cmu-hostgl.sock"
         self.touch_sock = self.guest_tmp / "cmu-in-touch.sock"
         self.kbd_sock = self.guest_tmp / "cmu-in-kbd.sock"
+        self.exec_sock = self.guest_tmp / "cmu-exec.sock"
         self.log_sock = self.guest_tmp / "dev_log"
+        self._usb_devnum_seq = 1
+        self._usb_devnums: dict[str, int] = {}
         self.usb = UsbManager(
             self.run_dir,
             backend="native",
             guest_tmp=self.guest_tmp,
             usb_dir=cfg.usb_dir,
+            on_change=self._on_usb_change,
         )
 
         self._stop_ev = threading.Event()
@@ -286,6 +346,8 @@ class NativeSession:
         self._log_ring = LogRingBuffer(maxlen=500)
         self._log_lines: list[str] = []
         self._log_lock = threading.Lock()
+        self._mounts_lock = threading.Lock()
+        self._rootfs_dir: Optional[Path] = None
         self.disclaimer_sec: Optional[float] = None
         self.home_sec: Optional[float] = None
 
@@ -310,8 +372,109 @@ class NativeSession:
         hostgl_bin = ensure_hostgl_native(self.paths)
         return self.paths.rootfs_dir, self.paths.qemu_user_bin, hostgl_bin
 
-    def _prepare_runtime(self, rootfs_dir: Path) -> None:
+    def _on_usb_change(self, action: str, slot: str, slots: dict[str, UsbSlotState]) -> None:
+        if action == "insert":
+            self._usb_devnum_seq += 1
+            self._usb_devnums[slot] = self._usb_devnum_seq
+        elif action == "eject":
+            self._usb_devnums.pop(slot, None)
+        self._sync_usb_sysfs_and_mounts(slots)
+
+    def _sync_usb_sysfs_and_mounts(self, slots: Optional[dict[str, UsbSlotState]] = None) -> None:
+        if not self.guest_tmp.is_dir():
+            return
+        if slots is None:
+            slots = self.usb.status()
+        with self._mounts_lock:
+            # Update virtual /sys/bus/usb/devices and /sys/class/block/<slot>
+            usb_bus = self.guest_tmp / "sys/bus/usb/devices"
+            blk_cls = self.guest_tmp / "sys/class/block"
+            usb_bus.mkdir(parents=True, exist_ok=True)
+            blk_cls.mkdir(parents=True, exist_ok=True)
+            for child in list(usb_bus.iterdir()):
+                shutil.rmtree(child, ignore_errors=True)
+            for child in list(blk_cls.iterdir()):
+                if child.is_symlink() or child.is_file():
+                    child.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(child, ignore_errors=True)
+
+            mount_lines = [
+                "rootfs / rootfs rw 0 0",
+                "/dev/ffx01p1 / relfs ro,noatime 0 0",
+                "/dev/mmcblk0p2 /tmp/mnt/data_persist relfs rw,noatime 0 0",
+            ]
+            # Preserve current "/" rw/ro mode if .cmu-mounts already exists
+            mounts_file = self.guest_tmp / ".cmu-mounts"
+            if mounts_file.is_file():
+                try:
+                    for ln in mounts_file.read_text().splitlines():
+                        if ln.startswith("/dev/ffx01p1 / relfs "):
+                            mount_lines[1] = ln
+                            break
+                except OSError:
+                    pass
+
+            for idx, slot in enumerate(sorted(slots.keys()), start=1):
+                dev_id = f"1-{idx}"
+                devnum = self._usb_devnums.setdefault(slot, idx + 1)
+                dev_dir = usb_bus / dev_id
+                blk_dir = dev_dir / "block" / slot
+                blk_dir.mkdir(parents=True, exist_ok=True)
+                (dev_dir / "idVendor").write_text("0781\n")
+                (dev_dir / "idProduct").write_text("5583\n")
+                (dev_dir / "devnum").write_text(f"{devnum}\n")
+                (blk_cls / slot).symlink_to(f"../../bus/usb/devices/{dev_id}/block/{slot}")
+                mount_lines.append(
+                    f"/dev/{slot} /tmp/mnt/{slot} vfat rw,relatime,fmask=0022,dmask=0022 0 0"
+                )
+
+            tmp_m = self.guest_tmp / ".cmu-mounts.tmp"
+            tmp_m.write_text("\n".join(mount_lines) + "\n")
+            os.replace(tmp_m, mounts_file)
+
+    def _init_persistent_storage(self, rootfs_dir: Path) -> None:
+        if self.persist_dir.exists():
+            shutil.rmtree(self.persist_dir, ignore_errors=True)
+        self.persist_data.mkdir(parents=True, exist_ok=True)
+        (self.persist_nvram / "keys").mkdir(parents=True, exist_ok=True)
+        for nm in ("add", "remove", "commit"):
+            (self.persist_nvram / nm).write_text("")
+        if self.cfg.writable_rootfs:
+            src_ub = rootfs_dir / "usr/bin"
+            src_ssh = rootfs_dir / "etc/ssh"
+            if src_ub.is_dir():
+                shutil.copytree(src_ub, self.rw_usr_bin, symlinks=True)
+            if src_ssh.is_dir():
+                shutil.copytree(src_ssh, self.rw_etc_ssh, symlinks=True)
+
+    def _handle_sm_cfg_request(self, src_guest_path: str) -> None:
+        rootfs_dir = self._rootfs_dir
+        if rootfs_dir is None:
+            return
+        if src_guest_path.startswith("/tmp/"):
+            host_src = self.guest_tmp / src_guest_path[5:]
+        else:
+            host_src = rootfs_dir / src_guest_path.lstrip("/")
+        if not host_src.is_file():
+            host_src = self.paths.sm_conf if self.paths.sm_conf.is_file() else (rootfs_dir / "jci/sm/sm.conf")
+        sm_xml = build_native_sm_conf(host_src.read_text(), opera_settle_sec=self.cfg.opera_settle_sec)
+        dst = self.guest_tmp / ".cmu-sim-sm.conf"
+        tmp_dst = self.guest_tmp / ".cmu-sim-sm.conf.tmp"
+        tmp_dst.write_text(sm_xml)
+        os.replace(tmp_dst, dst)
+        (self.guest_tmp / ".cmu-sm-cfg-ready").write_text("1\n")
+
+    def _prepare_runtime(self, rootfs_dir: Path, *, preserve_state: bool = False, keep_usb: bool = False) -> None:
+        self._rootfs_dir = rootfs_dir
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        saved_usb: dict[str, UsbSlotState] = {}
+        if preserve_state and keep_usb:
+            saved_usb = self.usb.status()
+
+        if not preserve_state:
+            self._init_persistent_storage(rootfs_dir)
+
         for d in (self.control_dir, self.guest_tmp, self.cfg_dir, self.opt_stage):
             if d.exists():
                 shutil.rmtree(d, ignore_errors=True)
@@ -323,26 +486,39 @@ class NativeSession:
             "mnt/data", "mnt/data_persist", "redirlogs",
             "sys/devices/virtual/input",
             "sys/devices/virtual/thermal/thermal_zone0",
+            "sys/devices/virtual/block/ffx01/queue",
             "sys/class/gpio/gpiochip0",
             "sys/class/gpio/gpiochip224",
+            "sys/class/nvram/nv-config",
+            "sys/bus/usb/devices",
+            "sys/class/block",
         ):
             (self.guest_tmp / sub).mkdir(parents=True, exist_ok=True)
 
         (self.guest_tmp / "sys/devices/virtual/thermal/thermal_zone0/temp").write_text("40000\n")
         (self.guest_tmp / "sys/devices/virtual/thermal/thermal_zone0/trip_point_0_temp").write_text("105000\n")
+        (self.guest_tmp / "sys/devices/virtual/block/ffx01/dev").write_text("253:16\n")
+        ra_p = self.guest_tmp / "sys/devices/virtual/block/ffx01/queue/read_ahead_kb"
+        ra_p.write_text("128\n")
+        ra_p.chmod(0o644)
         (self.guest_tmp / "sys/class/gpio/gpiochip0/vim").write_text("0\n")
         (self.guest_tmp / "sys/class/gpio/gpiochip224/vim").write_text("0\n")
+        wcp_val = "1" if self.cfg.board_wcp else "0"
         for g, val in (
             ("ACC_Sense", "1"), ("CAN_Ignition_Status", "1"), ("Power Hold", "1"),
             ("MAP_Normal_Mode", "1"), ("MAP_Powerdown_Ready", "0"), ("Reset VIP", "1"),
             ("Reverse", "0"), ("Safe_Shutdown", "0"),
             ("DO_CAM_PWR_EN", "0"), ("DO_MAP_BOOT_FAIL", "0"), ("DO_MIC_PWR_EN", "0"), ("Emergency", "0"),
+            ("DI_TP1056", wcp_val), ("DI_TP1029", "0"),
         ):
             gd = self.guest_tmp / "sys/class/gpio" / g
             gd.mkdir(parents=True, exist_ok=True)
             (gd / "value").write_text(val + "\n")
             (gd / "direction").write_text("in\n")
             (gd / "edge").write_text("none\n")
+
+        # Unique per-boot RFC4122 boot_id for /proc/sys/kernel/random/boot_id
+        (self.guest_tmp / ".cmu-boot-id").write_text(f"{uuid.uuid4()}\n")
 
         # Stage /opt/cmu-lab-gl overlay (symlinks + hostgl + wrappers)
         for sub in ("lib", "bin", "hostgl"):
@@ -359,12 +535,17 @@ class NativeSession:
         audio_stub = self.opt_stage / "bin" / "cmu-audio-stub.sh"
         audio_stub.write_text(AUDIO_STUB_TEMPLATE)
         audio_stub.chmod(0o755)
+        tranlogo_stub = self.opt_stage / "bin" / "cmu-tranlogo-stub.sh"
+        tranlogo_stub.write_text(TRANLOGO_STUB_TEMPLATE)
+        tranlogo_stub.chmod(0o755)
 
-        # Generate patched configs
+        # Generate patched configs (keep /jci/sm/sm.conf 100% untouched OEM bytes!)
         comp_src = self.paths.compositor_conf if self.paths.compositor_conf.is_file() else (rootfs_dir / "etc/wayland/compositor.conf")
         sm_src = self.paths.sm_conf if self.paths.sm_conf.is_file() else (rootfs_dir / "jci/sm/sm.conf")
         (self.cfg_dir / "compositor.conf").write_text(patch_compositor_conf(comp_src.read_text()))
-        (self.cfg_dir / "sm.conf").write_text(build_native_sm_conf(sm_src.read_text(), opera_settle_sec=self.cfg.opera_settle_sec))
+        default_sm_xml = build_native_sm_conf(sm_src.read_text(), opera_settle_sec=self.cfg.opera_settle_sec)
+        (self.cfg_dir / "sm.conf").write_text(default_sm_xml)
+        (self.guest_tmp / ".cmu-default-sm.conf").write_text(default_sm_xml)
         for dbus_name in ("hmi.conf", "service.conf"):
             src_d = rootfs_dir / "etc/dbus-1" / dbus_name
             if src_d.is_file():
@@ -376,10 +557,20 @@ class NativeSession:
 
         if self.usb.state_file.exists():
             self.usb.state_file.unlink()
-        for spec in self.cfg.usb_specs:
-            slot, source, preset = parse_usb_spec(spec)
-            st = self.usb.insert(source, slot=slot, preset=preset)
-            print(f"[usb] inserted {st.label!r} at {st.guest_path} ({st.file_count} files)", flush=True)
+        if preserve_state:
+            if keep_usb:
+                for slot, st in saved_usb.items():
+                    self.usb.insert(st.source, slot=slot, preset=st.preset, label=st.label)
+            else:
+                self._usb_devnums.clear()
+        else:
+            self._usb_devnums.clear()
+            for spec in self.cfg.usb_specs:
+                slot, source, preset = parse_usb_spec(spec)
+                st = self.usb.insert(source, slot=slot, preset=preset)
+                print(f"[usb] inserted {st.label!r} at {st.guest_path} ({st.file_count} files)", flush=True)
+
+        self._sync_usb_sysfs_and_mounts()
 
         (self.run_dir / "session.json").write_text(
             json.dumps(
@@ -388,6 +579,7 @@ class NativeSession:
                     "run_name": self.cfg.run_name,
                     "control_dir": str(self.control_dir),
                     "ctrl_sock": str(self.ctrl_sock),
+                    "exec_sock": str(self.exec_sock),
                     "guest_tmp": str(self.guest_tmp),
                     "usb_dir": str(self.cfg.usb_dir) if self.cfg.usb_dir else None,
                     "headless": self.cfg.headless,
@@ -406,6 +598,7 @@ class NativeSession:
         self._log_srv = s
 
         tapped = False
+        quicktranlogo_fallback_started = False
         client = NativeControlClient(self.ctrl_sock, timeout=5.0)
 
         def on_disclaimer() -> None:
@@ -419,8 +612,22 @@ class NativeSession:
                 if self.cfg.verbose:
                     print(f"[warn] auto-agree tap failed: {e}", file=sys.stderr, flush=True)
 
+        def on_quicktranlogo_home_fallback() -> None:
+            # When Info-level syslog is suppressed (e.g. Open Connect base=1 startup
+            # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced, but
+            # SM still emits a Warn line when jciMMUI stops quicktranlogo at the exact
+            # Disclaimer -> HomeScreen transition (~0.85s before crossfade finishes).
+            time.sleep(1.8)
+            if self._stop_ev.is_set() or self._home_ev.is_set():
+                return
+            dt_now = time.monotonic() - self._t0
+            if self.home_sec is None:
+                self.home_sec = dt_now
+            print(f"[+{dt_now:.2f}s] Mazda Connect Home Screen ready!", flush=True)
+            self._home_ev.set()
+
         def loop() -> None:
-            nonlocal tapped
+            nonlocal tapped, quicktranlogo_fallback_started
             while not self._stop_ev.is_set():
                 try:
                     raw = s.recv(4096)
@@ -446,8 +653,16 @@ class NativeSession:
                 elif "template transition complete for MainMenuTmplt1" in line:
                     if self.home_sec is None:
                         self.home_sec = dt
-                    print(f"[+{dt:.2f}s] Mazda Connect Home Screen ready!", flush=True)
-                    self._home_ev.set()
+                    if not self._home_ev.is_set():
+                        print(f"[+{dt:.2f}s] Mazda Connect Home Screen ready!", flush=True)
+                        self._home_ev.set()
+                elif (
+                    "Tried to stop a service (quicktranlogo) that is already stopped" in line
+                    and not quicktranlogo_fallback_started
+                    and not self._home_ev.is_set()
+                ):
+                    quicktranlogo_fallback_started = True
+                    threading.Thread(target=on_quicktranlogo_home_fallback, daemon=True).start()
 
         threading.Thread(target=loop, daemon=True).start()
 
@@ -532,8 +747,16 @@ class NativeSession:
             "--ro-bind", str(qemu_user), "/tmp/.cmu-qemu-arm",
             "--bind", str(self.log_sock), "/dev/log",
             "--ro-bind", str(self.cfg_dir / "compositor.conf"), "/etc/wayland/compositor.conf",
-            "--ro-bind", str(self.cfg_dir / "sm.conf"), "/jci/sm/sm.conf",
         ]
+        if self.persist_data.is_dir():
+            cmd += ["--bind", str(self.persist_data), "/tmp/mnt/data_persist"]
+        if self.persist_nvram.is_dir():
+            cmd += ["--bind", str(self.persist_nvram), "/sys/class/nvram/nv-config"]
+        if self.cfg.writable_rootfs:
+            if self.rw_usr_bin.is_dir():
+                cmd += ["--bind", str(self.rw_usr_bin), "/usr/bin"]
+            if self.rw_etc_ssh.is_dir():
+                cmd += ["--bind", str(self.rw_etc_ssh), "/etc/ssh"]
         for dbus_name in ("hmi.conf", "service.conf"):
             p = self.cfg_dir / dbus_name
             if p.is_file():
@@ -569,6 +792,10 @@ class NativeSession:
 
         cmd += [
             "--setenv", "CMU_QEMU_SELF_EXEC", "/tmp/.cmu-qemu-arm",
+            "--setenv", "CMU_FAKE_MOUNTS", "/tmp/.cmu-mounts",
+            "--setenv", "CMU_FAKE_BOOT_ID", "/tmp/.cmu-boot-id",
+            "--setenv", "CMU_FAKE_NVRAM", "/sys/class/nvram/nv-config",
+            "--setenv", "CMU_REBOOT_MARKER", "/tmp/.cmu-reboot-requested",
             "/tmp/.cmu-qemu-arm", "/bin/sh", "/tmp/init.sh",
         ]
         return cmd
@@ -601,12 +828,78 @@ class NativeSession:
     def usb_host_path(self, slot: str = DEFAULT_USB_SLOT) -> Path:
         return self.usb.host_slot_path(slot)
 
-    def start(self, *, wait_home: bool = False, home_timeout: float = 45.0) -> None:
+    def exec(self, command: str, *, timeout: float = 30.0) -> ExecResult:
+        deadline = time.monotonic() + min(timeout, 10.0)
+        while not self.exec_sock.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return ExecAgentClient(str(self.exec_sock)).exec(command, timeout=timeout)
+
+    def push_file(self, local_path: str | Path, guest_path: str) -> int:
+        return ExecAgentClient(str(self.exec_sock)).push_file(local_path, guest_path)
+
+    def push_dir(self, local_dir: str | Path, guest_root: str = "/") -> int:
+        return ExecAgentClient(str(self.exec_sock)).push_dir(local_dir, guest_root)
+
+    def set_acc(self, value: int) -> None:
+        val_p = self.guest_tmp / "sys/class/gpio/ACC_Sense/value"
+        val_p.parent.mkdir(parents=True, exist_ok=True)
+        val_p.write_text(f"{int(value)}\n")
+
+    def reboot_requested(self) -> bool:
+        return (self.guest_tmp / ".cmu-reboot-requested").is_file()
+
+    def wait_for_reboot_request(self, *, timeout: float = 15.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.reboot_requested():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def trigger_usb_autoupdate(self, slot: str = DEFAULT_USB_SLOT, *, timeout: float = 30.0) -> ExecResult:
+        s = validate_usb_slot(slot)
+        usb_port = "A" if s == "sda1" else "B"
+        # Simulate Mazda's real USB hotplug sequence:
+        # 1. Deliver MMUI usbaudio TimedSbn_ConnectionStatus (UMASS Connected) to Opera.
+        # 2. Run the USB drive's autoupdate payload.
+        usbaudio_js = (
+            "javascript:void(setTimeout(function(){"
+            "if(window.framework&&typeof framework.routeMmuiMsg==='function'){"
+            "framework.routeMmuiMsg({msgType:'msg',uiaId:'usbaudio',"
+            "msgId:'TimedSbn_ConnectionStatus',"
+            f"params:{{payload:{{status:'Connected',type:'UMASS',usb:'{usb_port}',name:'USB'}}}}}});"
+            "}"
+            "},0))"
+        )
+        cmd = (
+            f"if [ ! -f /tmp/mnt/{s}/jci-autoupdate ]; then echo 'missing jci-autoupdate' >&2; exit 2; fi; "
+            f"if [ ! -f /tmp/mnt/{s}/open-connect/run.sh ]; then echo 'missing open-connect/run.sh' >&2; exit 3; fi; "
+            f"sh /tmp/mnt/{s}/open-connect/run.sh; "
+            f"rc=$?; "
+            f"if [ $rc -eq 0 ] && [ -f /tmp/open-connect/feature/runtime.js ]; then "
+            f"dbus-send --address=unix:path=/tmp/dbus_hmi_socket --type=method_call "
+            f"--dest=com.jci.OPERA_IHU_PRIMARY /com/jci/OPERA_IHU_PRIMARY "
+            f"com.jci.opera_IHU_PRIMARY.Navigate \"string:{usbaudio_js}\" >/dev/null 2>&1 || true; "
+            f"fi; "
+            f"exit $rc"
+        )
+        return self.exec(cmd, timeout=timeout)
+
+    def start(
+        self,
+        *,
+        wait_home: bool = False,
+        home_timeout: float = 45.0,
+        preserve_state: bool = False,
+        keep_usb: bool = False,
+    ) -> None:
         rootfs_dir, qemu_user, hostgl_bin = self._validate_prereqs()
         self._stop_ev.clear()
         self._home_ev.clear()
+        self.disclaimer_sec = None
+        self.home_sec = None
         self._t0 = time.monotonic()
-        self._prepare_runtime(rootfs_dir)
+        self._prepare_runtime(rootfs_dir, preserve_state=preserve_state, keep_usb=keep_usb)
         self._start_syslog_listener()
         self._start_hostgl(hostgl_bin)
         if self.cfg.web_port:
@@ -637,6 +930,17 @@ class NativeSession:
                 s = line.rstrip("\r\n")
                 if s:
                     self._record_log(f"[+{time.monotonic() - self._t0:.2f}s] {s}")
+                if "CMU_SIM_BOOT stage=sm_cfg_req" in line:
+                    src = "/jci/sm/sm.conf"
+                    for tok in s.split():
+                        if tok.startswith("src="):
+                            src = tok[4:]
+                            break
+                    try:
+                        self._handle_sm_cfg_request(src)
+                    except Exception as exc:
+                        self._record_log(f"[+{time.monotonic() - self._t0:.2f}s] [error] sm_cfg_req failed: {exc}")
+                        (self.guest_tmp / ".cmu-sm-cfg-ready").write_text("1\n")
                 if (
                     self.cfg.verbose
                     or "CMU_SIM_BOOT" in line
@@ -659,6 +963,29 @@ class NativeSession:
                     raise RuntimeError(f"cmu-hostgl-native exited prematurely (rc={self._hostgl.returncode})")
                 time.sleep(0.1)
             raise TimeoutError(f"Timed out after {home_timeout}s waiting for Mazda Connect Home Screen")
+
+    def reboot(
+        self,
+        *,
+        wait_home: bool = True,
+        home_timeout: float = 45.0,
+        keep_usb: bool = False,
+        auto_agree: Optional[bool] = None,
+    ) -> None:
+        """Simulate a full CMU reboot, preserving writable rootfs, data_persist, and NVRAM."""
+        old_auto = self.cfg.auto_agree
+        if auto_agree is not None:
+            self.cfg.auto_agree = auto_agree
+        try:
+            self.stop()
+            self.start(
+                wait_home=wait_home,
+                home_timeout=home_timeout,
+                preserve_state=True,
+                keep_usb=keep_usb,
+            )
+        finally:
+            self.cfg.auto_agree = old_auto
 
     def stop(self) -> None:
         self._stop_ev.set()

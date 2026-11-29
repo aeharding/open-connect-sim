@@ -357,7 +357,13 @@ def cmd_input(args: argparse.Namespace, paths: SimPaths) -> int:
 
 
 def cmd_exec(args: argparse.Namespace, paths: SimPaths) -> int:
-    sock = args.socket or str(_control_dir(paths, args.name) / "exec.sock")
+    meta = _session_meta(paths, args.name)
+    if args.socket:
+        sock = args.socket
+    elif meta.get("exec_sock") and Path(meta["exec_sock"]).exists():
+        sock = str(meta["exec_sock"])
+    else:
+        sock = str(_control_dir(paths, args.name) / "exec.sock")
     client = ExecAgentClient(sock)
     command = " ".join(args.cmd)
     res = client.exec(command, timeout=args.timeout)

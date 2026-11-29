@@ -35,7 +35,7 @@ static int is_mmui_process(void) {
         if (buf[i] == '\0') buf[i] = ' ';
     }
     buf[n] = '\0';
-    if (strstr(buf, "svcjcimmui") != NULL) {
+    if (strstr(buf, "svcjcimmui") != NULL || strstr(buf, "/mmui.so") != NULL) {
         cached = 1;
     }
     return cached;

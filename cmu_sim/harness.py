@@ -89,6 +89,10 @@ class SimHarness:
         run_name: str = "harness-native",
         auto_agree: bool = True,
         headless: bool = True,
+        writable_rootfs: bool = True,
+        board_wcp: bool = False,
+        verbose: bool = False,
+        ready_timeout: float = 90.0,
         failure_artifact_dir: Optional[str | Path] = None,
     ) -> "NativeHarness":
         st = Path(state_dir).expanduser().resolve() if state_dir else default_state_dir()
@@ -100,9 +104,12 @@ class SimHarness:
             usb_dir=Path(usb_dir).expanduser().resolve() if usb_dir else None,
             auto_agree=auto_agree,
             headless=headless,
+            writable_rootfs=writable_rootfs,
+            board_wcp=board_wcp,
+            verbose=verbose,
         )
         art = Path(failure_artifact_dir).resolve() if failure_artifact_dir else None
-        return NativeHarness(SimPaths(st), cfg, failure_artifact_dir=art)
+        return NativeHarness(SimPaths(st), cfg, ready_timeout=ready_timeout, failure_artifact_dir=art)
 
     def _read_uart_loop(self) -> None:
         assert self.session.proc is not None and self.session.proc.stdout is not None
@@ -264,17 +271,20 @@ class NativeHarness:
         paths: SimPaths,
         cfg: NativeConfig,
         *,
+        ready_timeout: float = 90.0,
         failure_artifact_dir: Optional[Path] = None,
     ) -> None:
         self.paths = paths
         self.cfg = cfg
+        self.ready_timeout = float(ready_timeout)
         self.failure_artifact_dir = failure_artifact_dir
         self.session = NativeSession(paths, cfg)
         self._ctrl = NativeControlClient(self.session.ctrl_sock, timeout=5.0)
 
-    def start(self, ready_timeout: float = 45.0) -> "NativeHarness":
+    def start(self, ready_timeout: Optional[float] = None) -> "NativeHarness":
+        timeout = self.ready_timeout if ready_timeout is None else ready_timeout
         try:
-            self.session.start(wait_home=True, home_timeout=ready_timeout)
+            self.session.start(wait_home=True, home_timeout=timeout)
             return self
         except Exception:
             self.stop()
@@ -282,6 +292,46 @@ class NativeHarness:
 
     def stop(self) -> None:
         self.session.stop()
+
+    def reboot(
+        self,
+        *,
+        ready_timeout: float = 90.0,
+        keep_usb: bool = False,
+        auto_agree: Optional[bool] = None,
+    ) -> "NativeHarness":
+        self.session.reboot(
+            wait_home=True,
+            home_timeout=ready_timeout,
+            keep_usb=keep_usb,
+            auto_agree=auto_agree,
+        )
+        return self
+
+    @property
+    def disclaimer_seen(self) -> bool:
+        return self.session.disclaimer_sec is not None
+
+    def exec(self, command: str, *, timeout: float = 30.0) -> ExecResult:
+        return self.session.exec(command, timeout=timeout)
+
+    def push_file(self, local_path: str | Path, guest_path: str) -> int:
+        return self.session.push_file(local_path, guest_path)
+
+    def push_dir(self, local_dir: str | Path, guest_root: str = "/") -> int:
+        return self.session.push_dir(local_dir, guest_root)
+
+    def set_acc(self, value: int) -> None:
+        self.session.set_acc(value)
+
+    def trigger_usb_autoupdate(self, slot: str = DEFAULT_USB_SLOT, *, timeout: float = 30.0) -> ExecResult:
+        return self.session.trigger_usb_autoupdate(slot=slot, timeout=timeout)
+
+    def reboot_requested(self) -> bool:
+        return self.session.reboot_requested()
+
+    def wait_for_reboot_request(self, *, timeout: float = 15.0) -> bool:
+        return self.session.wait_for_reboot_request(timeout=timeout)
 
     def __enter__(self) -> "NativeHarness":
         return self.start()

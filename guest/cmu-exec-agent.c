@@ -19,7 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -321,25 +323,7 @@ static void abort_active_write(int *write_fd, char *write_tmp) {
     }
 }
 
-int main(int argc, char **argv) {
-    const char *dev = (argc > 1) ? argv[1] : "/dev/ttymxc3";
-    int sfd = open_serial(dev);
-    if (sfd < 0) {
-        fprintf(stderr, "cmu-exec-agent: cannot open %s: %s\n", dev, strerror(errno));
-        return 1;
-    }
-
-    FILE *rf = fopen("/tmp/cmu-exec-ready", "w");
-    if (rf) {
-        fprintf(rf, "dev=%s pid=%d\n", dev, (int)getpid());
-        fclose(rf);
-    }
-
-    const size_t line_cap = 65536;
-    char *line = (char *)malloc(line_cap);
-    uint8_t *dec_buf = (uint8_t *)malloc(line_cap);
-    if (!line || !dec_buf) return 1;
-
+static void serve_stream(int sfd, int is_socket, char *line, uint8_t *dec_buf, size_t line_cap) {
     int write_fd = -1;
     size_t write_total = 0;
     char write_tmp[1024] = "";
@@ -354,10 +338,12 @@ int main(int argc, char **argv) {
         ssize_t r = read(sfd, rbuf, sizeof(rbuf));
         if (r < 0) {
             if (errno == EINTR) continue;
+            if (is_socket) break;
             usleep(10000);
             continue;
         }
         if (r == 0) {
+            if (is_socket) break;
             usleep(10000);
             continue;
         }
@@ -455,5 +441,63 @@ int main(int argc, char **argv) {
             }
         }
     }
+    abort_active_write(&write_fd, write_tmp);
+}
+
+int main(int argc, char **argv) {
+    const char *dev = (argc > 1) ? argv[1] : "/dev/ttymxc3";
+    const size_t line_cap = 65536;
+    char *line = (char *)malloc(line_cap);
+    uint8_t *dec_buf = (uint8_t *)malloc(line_cap);
+    if (!line || !dec_buf) return 1;
+
+    if (strncmp(dev, "unix:", 5) == 0) {
+        const char *spath = dev + 5;
+        unlink(spath);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (lfd < 0) {
+            fprintf(stderr, "cmu-exec-agent: socket(%s): %s\n", spath, strerror(errno));
+            return 1;
+        }
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", spath);
+        if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(lfd, 8) < 0) {
+            fprintf(stderr, "cmu-exec-agent: bind/listen(%s): %s\n", spath, strerror(errno));
+            close(lfd);
+            return 1;
+        }
+        chmod(spath, 0666);
+        FILE *rf = fopen("/tmp/cmu-exec-ready", "w");
+        if (rf) {
+            fprintf(rf, "dev=%s pid=%d\n", dev, (int)getpid());
+            fclose(rf);
+        }
+        for (;;) {
+            int cfd = accept(lfd, NULL, NULL);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                usleep(10000);
+                continue;
+            }
+            serve_stream(cfd, 1, line, dec_buf, line_cap);
+            close(cfd);
+        }
+    }
+
+    int sfd = open_serial(dev);
+    if (sfd < 0) {
+        fprintf(stderr, "cmu-exec-agent: cannot open %s: %s\n", dev, strerror(errno));
+        return 1;
+    }
+
+    FILE *rf = fopen("/tmp/cmu-exec-ready", "w");
+    if (rf) {
+        fprintf(rf, "dev=%s pid=%d\n", dev, (int)getpid());
+        fclose(rf);
+    }
+
+    serve_stream(sfd, 0, line, dec_buf, line_cap);
     return 0;
 }

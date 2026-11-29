@@ -145,6 +145,10 @@ AUDIO_STUB_TEMPLATE = """#!/bin/sh
 exec /bin/busybox sleep 999999
 """
 
+TRANLOGO_STUB_TEMPLATE = """#!/bin/sh
+: > /var/run/tranlogo_ready_flag
+"""
+
 
 def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
     """Transform stock sm.conf into a fast 20-service HMI boot graph with Opera readiness gating."""
@@ -215,6 +219,13 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
 
     keep = {"dbus_hmi", "dbus_service", "lvds_service", "vim_app", "tranlogo", "opera_ready_gate", "audio_manager"}
     stack = ["Opera", "jciMMUI", "system_mazda_my14", "jciNativegui", "jciAppsdk", "jciDbapi", "jciBLMTIME"]
+    if "open_connect_settings" in svc_map:
+        oc_el = svc_map["open_connect_settings"][0]
+        for dep in list(oc_el.findall("dependency")):
+            oc_el.remove(dep)
+        ET.SubElement(oc_el, "dependency", {"type": "service", "value": "jciMMUI"})
+        svc_map["open_connect_settings"] = (oc_el, ["jciMMUI"])
+        keep.add("open_connect_settings")
     while stack:
         n = stack.pop()
         if n in keep or n not in svc_map:
@@ -248,6 +259,9 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
             el.set("path", "/bin/true")
             el.set("args", "")
             el.set("autorun", "no")
+            el.set("exit_allowed", "yes")
+            el.set("started_after_exit_allowed", "yes")
+            el.attrib.pop("ready_flag", None)
             continue
         if name not in keep:
             el.set("autorun", "no")
@@ -361,6 +375,10 @@ def assemble_run_initrd(
     audio_stub = ov / "opt/cmu-lab-gl/bin/cmu-audio-stub.sh"
     audio_stub.write_text(AUDIO_STUB_TEMPLATE)
     audio_stub.chmod(0o755)
+
+    tranlogo_stub = ov / "opt/cmu-lab-gl/bin/cmu-tranlogo-stub.sh"
+    tranlogo_stub.write_text(TRANLOGO_STUB_TEMPLATE)
+    tranlogo_stub.chmod(0o755)
 
     (ov / "etc/wayland/compositor.conf").write_text(
         patch_compositor_conf(paths.compositor_conf.read_text())
