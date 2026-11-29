@@ -51,11 +51,22 @@ NATIVE_PRUNE_PREFIXES = (
     "usr/share/man",
 )
 
+# Small OEM config files under pruned subtrees that mods/tests still inspect or hash.
+NATIVE_KEEP_FILES = (
+    "jci/nng/NNG_debugging_OFF.ini",
+)
+
 _COPY_LINE_RE = re.compile(r"^\s*\d+\s*=\s*Copy\s*,\s*([^,]+)\s*,\s*([^,\r\n]+)", re.IGNORECASE)
 
 
-def _should_prune(rel_posix: str, prefixes: tuple[str, ...]) -> bool:
+def _should_prune(
+    rel_posix: str,
+    prefixes: tuple[str, ...],
+    keep_files: tuple[str, ...] = NATIVE_KEEP_FILES,
+) -> bool:
     norm = rel_posix.lstrip("./")
+    if norm in keep_files:
+        return False
     for p in prefixes:
         if norm == p or norm.startswith(p + "/"):
             return True
@@ -522,6 +533,13 @@ def import_rootfs_directory(
                 shutil.rmtree(t, ignore_errors=True)
             elif t.exists() or t.is_symlink():
                 t.unlink(missing_ok=True)
+
+        for keep_rel in NATIVE_KEEP_FILES:
+            src_keep = rootfs_dir / keep_rel
+            if src_keep.is_file() and not src_keep.is_symlink():
+                dst_keep = stage / keep_rel
+                dst_keep.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_keep, dst_keep)
 
         _ensure_rootfs_mountpoints(stage)
 
