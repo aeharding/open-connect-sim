@@ -93,6 +93,23 @@ class TestVirtualUsb(unittest.TestCase):
             self.assertEqual(mgr.eject_all(), ["sdb1"])
             self.assertEqual(mgr.status(), {})
 
+    def test_usb_manager_on_change_callback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run"
+            guest_tmp = run_dir / "guest_tmp"
+            (guest_tmp / "mnt").mkdir(parents=True)
+            events: list[tuple[str, str, int]] = []
+            mgr = UsbManager(
+                run_dir,
+                backend="native",
+                guest_tmp=guest_tmp,
+                on_change=lambda action, slot, slots: events.append((action, slot, len(slots))),
+            )
+            mgr.insert(None, slot="sda1", preset="empty")
+            mgr.eject("sda1")
+            self.assertEqual(events, [("insert", "sda1", 1), ("eject", "sda1", 0)])
+
     def test_cli_usb_subcommands_and_run_flags(self) -> None:
         p = build_parser()
         ns = p.parse_args([

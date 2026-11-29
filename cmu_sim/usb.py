@@ -179,6 +179,7 @@ class UsbManager:
         guest_tmp: Optional[Path] = None,
         exec_sock: Optional[Path] = None,
         usb_dir: Optional[Path] = None,
+        on_change=None,
     ) -> None:
         if backend not in ("native", "qemu"):
             raise ValueError(f"Unsupported USB backend: {backend!r}")
@@ -188,6 +189,7 @@ class UsbManager:
         self.exec_sock = Path(exec_sock) if exec_sock else (self.run_dir / "control" / "exec.sock")
         self.usb_dir = Path(usb_dir).expanduser().resolve() if usb_dir else None
         self.state_file = self.run_dir / "usb_state.json"
+        self._on_change = on_change
 
     @classmethod
     def from_session_meta(cls, run_dir: Path, meta: dict) -> "UsbManager":
@@ -307,6 +309,11 @@ class UsbManager:
         slots = self._load_state()
         slots[s] = st
         self._save_state(slots)
+        if self._on_change is not None:
+            try:
+                self._on_change("insert", s, slots)
+            except Exception:
+                pass
         return st
 
     def eject(self, slot: str = DEFAULT_USB_SLOT) -> bool:
@@ -331,6 +338,11 @@ class UsbManager:
         if s in slots:
             del slots[s]
             self._save_state(slots)
+        if self._on_change is not None:
+            try:
+                self._on_change("eject", s, slots)
+            except Exception:
+                pass
         return was_present
 
     def eject_all(self) -> list[str]:

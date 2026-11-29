@@ -38,11 +38,10 @@ from .paths import SimPaths
 DEFAULT_UP_PASSWORDS = ("5X/9vAVhovyU2ygK",)
 
 # Non-HMI bloat safely skipped while streaming rootfs.tar.gz for native user-mode.
-# Note: we intentionally keep jci/gui/apps/* intact so OEM apps & mods work cleanly.
+# Note: we keep jci/gui/apps/* and jci/vui/* intact so OEM apps, VUI plugins, and mods work cleanly.
 NATIVE_PRUNE_PREFIXES = (
     "jci/nng",
     "jci/vr",
-    "jci/vui",
     "jci/opera/DEMO",
     "jci/gui/common/images/intro",
     "usr/lib/gstreamer-0.10",

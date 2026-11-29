@@ -1,9 +1,487 @@
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -8805,9 +8805,95 @@
+@@ -8538,6 +8538,432 @@
+ }
+ #endif
+ 
++
++/* open-connect-sim: lightweight virtual CMU syscall helpers (opt-in via CMU_* env vars) */
++static unsigned char g_cmu_nvram_fds[1024];
++static int g_cmu_nvram_active = 0;
++
++static int cmu_resolve_fd_path(int dirfd, const char *fname, char *out, size_t cap)
++{
++    if (!fname || !fname[0] || cap < 8) {
++        return -1;
++    }
++    if (fname[0] == '/') {
++        size_t n = strlen(fname);
++        if (n >= cap) {
++            return -1;
++        }
++        memcpy(out, fname, n + 1);
++        return 0;
++    }
++    char base[PATH_MAX];
++    if (dirfd == AT_FDCWD) {
++        if (!getcwd(base, sizeof(base))) {
++            return -1;
++        }
++    } else if (dirfd >= 0) {
++        char fdlink[64];
++        snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
++        ssize_t r = readlink(fdlink, base, sizeof(base) - 1);
++        if (r <= 0) {
++            return -1;
++        }
++        base[r] = '\0';
++    } else {
++        return -1;
++    }
++    size_t bl = strlen(base);
++    while (bl > 1 && base[bl - 1] == '/') {
++        base[--bl] = '\0';
++    }
++    int n = (bl == 1 && base[0] == '/')
++        ? snprintf(out, cap, "/%s", fname)
++        : snprintf(out, cap, "%s/%s", base, fname);
++    return (n > 0 && (size_t)n < cap) ? 0 : -1;
++}
++
++static int cmu_is_proc_mounts_path(const char *p)
++{
++    if (strcmp(p, "/proc/self/mounts") == 0 || strcmp(p, "/proc/mounts") == 0) {
++        return 1;
++    }
++    if (strncmp(p, "/proc/", 6) == 0 && p[6] >= '1' && p[6] <= '9') {
++        const char *q = p + 6;
++        while (*q >= '0' && *q <= '9') {
++            q++;
++        }
++        if (strcmp(q, "/mounts") == 0) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static int cmu_maybe_fake_openat(int dirfd, const char *fname, int flags)
++{
++    const char *fake_mounts = getenv("CMU_FAKE_MOUNTS");
++    const char *fake_boot_id = getenv("CMU_FAKE_BOOT_ID");
++    if (!fake_mounts && !fake_boot_id) {
++        return -2;
++    }
++    char full[PATH_MAX];
++    if (cmu_resolve_fd_path(dirfd, fname, full, sizeof(full)) != 0) {
++        return -2;
++    }
++    if (fake_mounts && fake_mounts[0] == '/' && cmu_is_proc_mounts_path(full)) {
++        return open(fake_mounts, O_RDONLY | (flags & O_CLOEXEC));
++    }
++    if (fake_boot_id && fake_boot_id[0] == '/' &&
++        strcmp(full, "/proc/sys/kernel/random/boot_id") == 0) {
++        return open(fake_boot_id, O_RDONLY | (flags & O_CLOEXEC));
++    }
++    return -2;
++}
++
++static void cmu_track_nvram_fd(int fd, int dirfd, const char *fname)
++{
++    const char *nv = getenv("CMU_FAKE_NVRAM");
++    if (!nv || nv[0] != '/' || fd < 0 || fd >= (int)sizeof(g_cmu_nvram_fds)) {
++        return;
++    }
++    g_cmu_nvram_fds[fd] = 0;
++    char full[PATH_MAX];
++    if (cmu_resolve_fd_path(dirfd, fname, full, sizeof(full)) != 0) {
++        return;
++    }
++    size_t nvl = strlen(nv);
++    while (nvl > 1 && nv[nvl - 1] == '/') {
++        nvl--;
++    }
++    if (strncmp(full, nv, nvl) == 0 && full[nvl] == '/') {
++        if (strcmp(full + nvl + 1, "add") == 0) {
++            g_cmu_nvram_fds[fd] = 1;
++            g_cmu_nvram_active = 1;
++        } else if (strcmp(full + nvl + 1, "remove") == 0) {
++            g_cmu_nvram_fds[fd] = 2;
++            g_cmu_nvram_active = 1;
++        }
++    }
++}
++
++static void cmu_handle_nvram_write(int fd, const char *buf, size_t len)
++{
++    if (!g_cmu_nvram_active || fd < 0 || fd >= (int)sizeof(g_cmu_nvram_fds)) {
++        return;
++    }
++    unsigned char kind = g_cmu_nvram_fds[fd];
++    if (!kind || len == 0 || len >= 256) {
++        return;
++    }
++    const char *nv = getenv("CMU_FAKE_NVRAM");
++    if (!nv || nv[0] != '/') {
++        return;
++    }
++    char line[256];
++    memcpy(line, buf, len);
++    line[len] = '\0';
++    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
++        line[--len] = '\0';
++    }
++    if (len == 0) {
++        return;
++    }
++    char kpath[PATH_MAX];
++    if (kind == 1) {
++        char *eq = strchr(line, '=');
++        if (!eq || eq == line) {
++            return;
++        }
++        *eq = '\0';
++        const char *key = line;
++        const char *val = eq + 1;
++        if (strchr(key, '/')) {
++            return;
++        }
++        snprintf(kpath, sizeof(kpath), "%s/keys", nv);
++        mkdir(kpath, 0755);
++        snprintf(kpath, sizeof(kpath), "%s/keys/%s", nv, key);
++        int kfd = open(kpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++        if (kfd >= 0) {
++            char vbuf[256];
++            int vn = snprintf(vbuf, sizeof(vbuf), "%s\n", val);
++            if (vn > 0) {
++                ssize_t unused = write(kfd, vbuf, (size_t)vn);
++                (void)unused;
++            }
++            close(kfd);
++        }
++    } else if (kind == 2) {
++        if (strchr(line, '/')) {
++            return;
++        }
++        snprintf(kpath, sizeof(kpath), "%s/keys/%s", nv, line);
++        unlink(kpath);
++    }
++}
++
++static ssize_t cmu_maybe_readlink_proc_exe(const char *pathname, char *buf, size_t bufsiz)
++{
++    const char *self_exec = getenv("CMU_QEMU_SELF_EXEC");
++    if (!self_exec || self_exec[0] != '/' || !pathname || strncmp(pathname, "/proc/", 6) != 0) {
++        return -2;
++    }
++    const char *q = pathname + 6;
++    if (*q < '1' || *q > '9') {
++        return -2;
++    }
++    const char *pid_start = q;
++    while (*q >= '0' && *q <= '9') {
++        q++;
++    }
++    if (strcmp(q, "/exe") != 0) {
++        return -2;
++    }
++    char actual[PATH_MAX];
++    ssize_t ar = readlink(pathname, actual, sizeof(actual) - 1);
++    if (ar <= 0) {
++        return -2;
++    }
++    actual[ar] = '\0';
++    if (strcmp(actual, self_exec) != 0) {
++        return -2;
++    }
++    char cmdpath[64];
++    snprintf(cmdpath, sizeof(cmdpath), "/proc/%.*s/cmdline", (int)(q - pid_start), pid_start);
++    int cfd = open(cmdpath, O_RDONLY | O_CLOEXEC);
++    if (cfd < 0) {
++        return -2;
++    }
++    char cmdbuf[4096];
++    ssize_t cn = read(cfd, cmdbuf, sizeof(cmdbuf) - 1);
++    close(cfd);
++    if (cn <= 0) {
++        return -2;
++    }
++    cmdbuf[cn] = '\0';
++    /* Parse argv: [self_exec, "-0", arg0, real_exe, ...] or [self_exec, real_exe, ...] */
++    size_t pos = 0;
++    const char *args[6];
++    int argc = 0;
++    while (pos < (size_t)cn && argc < 6) {
++        args[argc++] = cmdbuf + pos;
++        pos += strlen(cmdbuf + pos) + 1;
++    }
++    const char *guest_exe = NULL;
++    int idx = 1;
++    while (idx < argc) {
++        if (strcmp(args[idx], "-0") == 0 && idx + 1 < argc) {
++            idx += 2;
++        } else if (args[idx][0] == '-') {
++            idx++;
++        } else {
++            guest_exe = args[idx];
++            break;
++        }
++    }
++    if (!guest_exe || guest_exe[0] != '/') {
++        return -2;
++    }
++    ssize_t out_n = (ssize_t)MIN(strlen(guest_exe), bufsiz);
++    memcpy(buf, guest_exe, (size_t)out_n);
++    return out_n;
++}
++
++static int cmu_maybe_fake_remount(const char *target, unsigned long flags)
++{
++    const char *fake_mounts = getenv("CMU_FAKE_MOUNTS");
++    if (!fake_mounts || fake_mounts[0] != '/' || !target || !(flags & MS_REMOUNT)) {
++        return -2;
++    }
++    int is_root = (strcmp(target, "/") == 0);
++    int is_usb = (strncmp(target, "/tmp/mnt/sd", 11) == 0);
++    if (!is_root && !is_usb) {
++        return -2;
++    }
++    int want_rw = ((flags & MS_RDONLY) == 0);
++    int fd = open(fake_mounts, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        errno = EACCES;
++        return -1;
++    }
++    char buf[16384];
++    ssize_t n = read(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    if (n < 0) {
++        return -1;
++    }
++    buf[n] = '\0';
++
++    char out[16384];
++    size_t used = 0;
++    char *p = buf;
++    while (*p) {
++        char *line = p;
++        while (*p && *p != '\n') {
++            p++;
++        }
++        int has_nl = (*p == '\n');
++        if (has_nl) {
++            *p++ = '\0';
++        }
++        char lcopy[1024];
++        snprintf(lcopy, sizeof(lcopy), "%s", line);
++        char *f[6];
++        int nf = 0;
++        char *lp = lcopy;
++        while (*lp && nf < 6) {
++            while (*lp == ' ' || *lp == '\t') {
++                lp++;
++            }
++            if (!*lp) {
++                break;
++            }
++            f[nf++] = lp;
++            while (*lp && *lp != ' ' && *lp != '\t') {
++                lp++;
++            }
++            if (*lp) {
++                *lp++ = '\0';
++            }
++        }
++        char nline[1024];
++        const char *emit = line;
++        if (nf == 6 && strcmp(f[1], target) == 0) {
++            if (is_root && strcmp(f[0], "/dev/ffx01p1") == 0 && strcmp(f[2], "relfs") == 0) {
++                snprintf(nline, sizeof(nline), "%s %s %s %s %s %s",
++                         f[0], f[1], f[2], want_rw ? "rw,noatime" : "ro,noatime", f[4], f[5]);
++                emit = nline;
++            } else if (is_usb && strcmp(f[2], "vfat") == 0) {
++                char nopts[512];
++                size_t nu = 0;
++                char *q = f[3];
++                while (*q && nu + 16 < sizeof(nopts)) {
++                    char *tok = q;
++                    while (*q && *q != ',') {
++                        q++;
++                    }
++                    int has_c = (*q == ',');
++                    if (has_c) {
++                        *q++ = '\0';
++                    }
++                    const char *t = tok;
++                    if (strcmp(tok, "ro") == 0 || strcmp(tok, "rw") == 0) {
++                        t = want_rw ? "rw" : "ro";
++                    }
++                    size_t tl = strlen(t);
++                    if (nu + tl + 2 < sizeof(nopts)) {
++                        memcpy(nopts + nu, t, tl);
++                        nu += tl;
++                        if (has_c) {
++                            nopts[nu++] = ',';
++                        }
++                    }
++                }
++                nopts[nu] = '\0';
++                snprintf(nline, sizeof(nline), "%s %s %s %s %s %s",
++                         f[0], f[1], f[2], nopts, f[4], f[5]);
++                emit = nline;
++            }
++        }
++        size_t el = strlen(emit);
++        if (used + el + 2 < sizeof(out)) {
++            memcpy(out + used, emit, el);
++            used += el;
++            if (has_nl) {
++                out[used++] = '\n';
++            }
++        }
++    }
++    char tmp[PATH_MAX];
++    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", fake_mounts, (int)getpid());
++    int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++    if (wfd < 0) {
++        return -1;
++    }
++    ssize_t wn = write(wfd, out, used);
++    close(wfd);
++    if (wn != (ssize_t)used || rename(tmp, fake_mounts) != 0) {
++        unlink(tmp);
++        return -1;
++    }
++    return 0;
++}
++
++static char **cmu_preserve_envp(char **envp, int envc, char ***extra_out, int *extra_n_out)
++{
++    static const char *const keys[] = {
++        "CMU_QEMU_SELF_EXEC",
++        "CMU_FAKE_MOUNTS",
++        "CMU_FAKE_BOOT_ID",
++        "CMU_FAKE_NVRAM",
++        "CMU_REBOOT_MARKER",
++    };
++    const int nkeys = (int)(sizeof(keys) / sizeof(keys[0]));
++    char **extras = g_new0(char *, nkeys);
++    int nextra = 0;
++    for (int k = 0; k < nkeys; k++) {
++        const char *val = getenv(keys[k]);
++        if (!val || !val[0]) {
++            continue;
++        }
++        size_t kl = strlen(keys[k]);
++        bool present = false;
++        for (int i = 0; i < envc; i++) {
++            if (strncmp(envp[i], keys[k], kl) == 0 && envp[i][kl] == '=') {
++                present = true;
++                break;
++            }
++        }
++        if (!present) {
++            extras[nextra++] = g_strdup_printf("%s=%s", keys[k], val);
++        }
++    }
++    if (nextra == 0) {
++        g_free(extras);
++        *extra_out = NULL;
++        *extra_n_out = 0;
++        return envp;
++    }
++    char **nenvp = g_new0(char *, envc + nextra + 1);
++    for (int i = 0; i < envc; i++) {
++        nenvp[i] = envp[i];
++    }
++    for (int i = 0; i < nextra; i++) {
++        nenvp[envc + i] = extras[i];
++    }
++    *extra_out = extras;
++    *extra_n_out = nextra;
++    return nenvp;
++}
++
++static void cmu_free_envp(char **orig_envp, char **nenvp, char **extras, int nextra)
++{
++    if (nenvp != orig_envp) {
++        g_free(nenvp);
++    }
++    if (extras) {
++        for (int i = 0; i < nextra; i++) {
++            g_free(extras[i]);
++        }
++        g_free(extras);
++    }
++}
++
++static int cmu_mark_reboot(void)
++{
++    const char *marker = getenv("CMU_REBOOT_MARKER");
++    if (!marker || marker[0] != '/') {
++        return 0;
++    }
++    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++    if (fd >= 0) {
++        ssize_t unused = write(fd, "reboot\n", 7);
++        (void)unused;
++        close(fd);
++    }
++    return 1;
++}
++
+ static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
+                               const char *fname, int flags, mode_t mode,
+                               int openat2_resolve, bool safe)
+@@ -8635,16 +9061,24 @@
+ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
+                     int flags, mode_t mode, bool safe)
+ {
+-    int fd = maybe_do_fake_open(cpu_env, dirfd, pathname, flags, mode, 0, safe);
++    int fd = cmu_maybe_fake_openat(dirfd, pathname, flags);
++    if (fd > -2) {
++        return fd;
++    }
++    fd = maybe_do_fake_open(cpu_env, dirfd, pathname, flags, mode, 0, safe);
+     if (fd > -2) {
+         return fd;
+     }
+ 
+     if (safe) {
+-        return safe_openat(dirfd, path(pathname), flags, mode);
++        fd = safe_openat(dirfd, path(pathname), flags, mode);
+     } else {
+-        return openat(dirfd, path(pathname), flags, mode);
++        fd = openat(dirfd, path(pathname), flags, mode);
+     }
++    if (fd >= 0) {
++        cmu_track_nvram_fd(fd, dirfd, pathname);
++    }
++    return fd;
+ }
+ 
+ 
+@@ -8714,7 +9148,12 @@
+         /* We cannot NUL terminate the string. */
+         memcpy(buf, exec_path, ret);
+     } else {
+-        ret = readlink(path(pathname), buf, bufsiz);
++        ssize_t cr = cmu_maybe_readlink_proc_exe(pathname, buf, bufsiz);
++        if (cr != -2) {
++            ret = cr;
++        } else {
++            ret = readlink(path(pathname), buf, bufsiz);
++        }
+     }
+ 
+     return ret;
+@@ -8805,9 +9244,96 @@
      if (is_proc_myself(p, "exe")) {
          exe = exec_path;
      }
++    if (strcmp(exe, "/sbin/reboot") == 0 && cmu_mark_reboot()) {
++        _exit(0);
++    }
 +    const char *self_exec = getenv("CMU_QEMU_SELF_EXEC");
 +    if (self_exec && self_exec[0] == '/' && !is_execveat && strcmp(exe, self_exec) != 0) {
 +        int efd = open(exe, O_RDONLY | O_CLOEXEC);
@@ -20,40 +498,43 @@
 +                nargv[k++] = (char *)"-0";
 +                nargv[k++] = (argp[0] && argp[0][0]) ? argp[0] : (char *)exe;
 +                nargv[k++] = (char *)exe;
-+                for (int i = 1; i < argc; i++) nargv[k++] = argp[i];
++                for (int i = 1; i < argc; i++) {
++                    nargv[k++] = argp[i];
++                }
 +                nargv[k] = NULL;
-+                bool has_se = false;
-+                for (int i = 0; i < envc; i++) {
-+                    if (strncmp(envp[i], "CMU_QEMU_SELF_EXEC=", 19) == 0) { has_se = true; break; }
-+                }
-+                char **nenvp = envp;
-+                char *se_entry = NULL;
-+                if (!has_se) {
-+                    se_entry = g_strdup_printf("CMU_QEMU_SELF_EXEC=%s", self_exec);
-+                    nenvp = g_new0(char *, envc + 2);
-+                    for (int i = 0; i < envc; i++) nenvp[i] = envp[i];
-+                    nenvp[envc] = se_entry;
-+                }
++                char **extras = NULL;
++                int nextra = 0;
++                char **nenvp = cmu_preserve_envp(envp, envc, &extras, &nextra);
 +                ret = safe_execve(self_exec, nargv, nenvp);
 +                g_free(nargv);
-+                if (nenvp != envp) { g_free(nenvp); g_free(se_entry); }
++                cmu_free_envp(envp, nenvp, extras, nextra);
 +                goto cmu_exec_done;
 +            } else if (nr >= 3 && hdr[0] == '#' && hdr[1] == '!') {
 +                hdr[nr] = '\0';
 +                char *nl = strpbrk((char *)hdr + 2, "\r\n");
-+                if (nl) *nl = '\0';
++                if (nl) {
++                    *nl = '\0';
++                }
 +                char *s = (char *)hdr + 2;
-+                while (*s == ' ' || *s == '\t') s++;
++                while (*s == ' ' || *s == '\t') {
++                    s++;
++                }
 +                char *interp = s;
-+                while (*s && *s != ' ' && *s != '\t') s++;
++                while (*s && *s != ' ' && *s != '\t') {
++                    s++;
++                }
 +                char *opt = NULL;
 +                if (*s) {
 +                    *s++ = '\0';
-+                    while (*s == ' ' || *s == '\t') s++;
++                    while (*s == ' ' || *s == '\t') {
++                        s++;
++                    }
 +                    if (*s) {
 +                        opt = s;
 +                        char *e = opt + strlen(opt);
-+                        while (e > opt && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
++                        while (e > opt && (e[-1] == ' ' || e[-1] == '\t')) {
++                            *--e = '\0';
++                        }
 +                    }
 +                }
 +                if (interp[0] == '/') {
@@ -63,25 +544,20 @@
 +                    nargv[k++] = (char *)"-0";
 +                    nargv[k++] = interp;
 +                    nargv[k++] = interp;
-+                    if (opt && opt[0]) nargv[k++] = opt;
++                    if (opt && opt[0]) {
++                        nargv[k++] = opt;
++                    }
 +                    nargv[k++] = (char *)exe;
-+                    for (int i = 1; i < argc; i++) nargv[k++] = argp[i];
++                    for (int i = 1; i < argc; i++) {
++                        nargv[k++] = argp[i];
++                    }
 +                    nargv[k] = NULL;
-+                    bool has_se = false;
-+                    for (int i = 0; i < envc; i++) {
-+                        if (strncmp(envp[i], "CMU_QEMU_SELF_EXEC=", 19) == 0) { has_se = true; break; }
-+                    }
-+                    char **nenvp = envp;
-+                    char *se_entry = NULL;
-+                    if (!has_se) {
-+                        se_entry = g_strdup_printf("CMU_QEMU_SELF_EXEC=%s", self_exec);
-+                        nenvp = g_new0(char *, envc + 2);
-+                        for (int i = 0; i < envc; i++) nenvp[i] = envp[i];
-+                        nenvp[envc] = se_entry;
-+                    }
++                    char **extras = NULL;
++                    int nextra = 0;
++                    char **nenvp = cmu_preserve_envp(envp, envc, &extras, &nextra);
 +                    ret = safe_execve(self_exec, nargv, nenvp);
 +                    g_free(nargv);
-+                    if (nenvp != envp) { g_free(nenvp); g_free(se_entry); }
++                    cmu_free_envp(envp, nenvp, extras, nextra);
 +                    goto cmu_exec_done;
 +                }
 +            }
@@ -96,3 +572,69 @@
      ret = get_errno(ret);
  
      unlock_user(p, pathname, 0);
+@@ -9536,6 +10062,9 @@
+             g_free(copy);
+         } else {
+             ret = get_errno(safe_write(arg1, p, arg3));
++            if (ret > 0) {
++                cmu_handle_nvram_write((int)arg1, (const char *)p, (size_t)ret);
++            }
+         }
+         unlock_user(p, arg2, 0);
+         return ret;
+@@ -9604,6 +10133,9 @@
+         return get_errno(pidfd_getfd(arg1, arg2, arg3));
+ #endif
+     case TARGET_NR_close:
++        if (g_cmu_nvram_active && arg1 >= 0 && arg1 < (abi_long)sizeof(g_cmu_nvram_fds)) {
++            g_cmu_nvram_fds[arg1] = 0;
++        }
+         fd_trans_unregister(arg1);
+         return get_errno(close(arg1));
+ #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
+@@ -9817,12 +10349,17 @@
+              * do that since it's not guaranteed to be a NULL-terminated
+              * string.
+              */
+-            if (!arg5) {
+-                ret = mount(p, p2, p3, (unsigned long)arg4, NULL);
++            int cmu_mr = cmu_maybe_fake_remount((const char *)p2, (unsigned long)arg4);
++            if (cmu_mr != -2) {
++                ret = get_errno(cmu_mr);
+             } else {
+-                ret = mount(p, p2, p3, (unsigned long)arg4, g2h(cpu, arg5));
++                if (!arg5) {
++                    ret = mount(p, p2, p3, (unsigned long)arg4, NULL);
++                } else {
++                    ret = mount(p, p2, p3, (unsigned long)arg4, g2h(cpu, arg5));
++                }
++                ret = get_errno(ret);
+             }
+-            ret = get_errno(ret);
+ 
+             if (arg1) {
+                 unlock_user(p, arg1, 0);
+@@ -10818,7 +11355,12 @@
+                 /* We cannot NUL terminate the string. */
+                 memcpy(p2, exec_path, ret);
+             } else {
+-                ret = get_errno(readlinkat(arg1, path(p), p2, arg4));
++                ssize_t cr = cmu_maybe_readlink_proc_exe((const char *)p, p2, arg4);
++                if (cr != -2) {
++                    ret = cr;
++                } else {
++                    ret = get_errno(readlinkat(arg1, path(p), p2, arg4));
++                }
+             }
+             unlock_user(p2, arg3, ret);
+             unlock_user(p, arg2, 0);
+@@ -10834,6 +11376,9 @@
+         return ret;
+ #endif
+     case TARGET_NR_reboot:
++        if (cmu_mark_reboot()) {
++            return 0;
++        }
+         if (arg3 == LINUX_REBOOT_CMD_RESTART2) {
+            /* arg4 must be ignored in all other cases */
+            p = lock_user_string(arg4);

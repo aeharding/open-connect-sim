@@ -83,6 +83,11 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             self.assertTrue(paths.sm_conf.is_file())
             self.assertEqual(paths.kernel.read_bytes(), b"FAKEKERNEL")
 
+    def test_extract_up_preserves_jci_vui(self) -> None:
+        from cmu_sim.up_extract import NATIVE_PRUNE_PREFIXES
+
+        self.assertNotIn("jci/vui", NATIVE_PRUNE_PREFIXES)
+
     def test_import_rootfs_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -101,6 +106,70 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertIn('name="jciNativegui"', xml_out)
         self.assertIn('autorun="no"', xml_out)
         self.assertIn('name="opera_ready_gate"', xml_out)
+
+    def test_build_native_sm_conf_preserves_open_connect_settings_and_tranlogo(self) -> None:
+        sm_with_oc = SAMPLE_SM_XML.replace(
+            "</services>",
+            '    <service type="process" name="tranlogo" path="/jci/gui/tranlogo" ready_flag="/var/run/tranlogo_ready_flag" autorun="no"/>\n'
+            '    <service type="process" name="open_connect_settings" path="/bin/sh" args="/tmp/open-connect/service.sh boot" autorun="yes">\n'
+            '      <dependency type="service" value="stage_3"/>\n'
+            '    </service>\n'
+            '  </services>',
+        )
+        xml_out = build_native_sm_conf(sm_with_oc, opera_settle_sec=1)
+        self.assertIn('name="open_connect_settings"', xml_out)
+        self.assertIn('value="jciMMUI"', xml_out)
+        self.assertNotIn('value="stage_3"', xml_out)
+        self.assertIn('name="tranlogo"', xml_out)
+        self.assertIn('path="/bin/true"', xml_out)
+        self.assertNotIn('ready_flag="/var/run/tranlogo_ready_flag"', xml_out)
+
+    def test_build_bwrap_cmd_preserves_oem_sm_conf_and_sets_emu_env(self) -> None:
+        from cmu_sim.native_user import NativeConfig, NativeSession
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rootfs = root / "rootfs"
+            (rootfs / "jci/sm").mkdir(parents=True)
+            (rootfs / "etc/wayland").mkdir(parents=True)
+            (rootfs / "usr/bin").mkdir(parents=True)
+            (rootfs / "etc/ssh").mkdir(parents=True)
+            (rootfs / "jci/sm/sm.conf").write_text(SAMPLE_SM_XML)
+            (rootfs / "etc/wayland/compositor.conf").write_text("initial-visibility = hide\n")
+            paths = SimPaths(root / "state")
+            runner = NativeSession(paths, NativeConfig(writable_rootfs=True))
+            runner._prepare_runtime(rootfs)
+            cmd = runner._build_bwrap_cmd(rootfs, root / "qemu-arm")
+            # /jci/sm/sm.conf must NOT be bind-mounted over the OEM rootfs file
+            self.assertNotIn("/jci/sm/sm.conf", cmd)
+            # QEMU user-mode emulation env vars for static ARMv7 ELFs must be set
+            for key in (
+                "CMU_FAKE_MOUNTS",
+                "CMU_FAKE_BOOT_ID",
+                "CMU_FAKE_NVRAM",
+                "CMU_REBOOT_MARKER",
+            ):
+                self.assertIn(key, cmd)
+            # Persistent writable dirs mounted cleanly
+            for target in ("/tmp/mnt/data_persist", "/sys/class/nvram/nv-config", "/usr/bin", "/etc/ssh"):
+                self.assertIn(target, cmd)
+            # ACC GPIO toggle updates virtual /sys/class/gpio/ACC_Sense/value
+            acc_file = runner.guest_tmp / "sys/class/gpio/ACC_Sense/value"
+            self.assertEqual(acc_file.read_text().strip(), "1")
+            runner.set_acc(0)
+            self.assertEqual(acc_file.read_text().strip(), "0")
+            # USB insert/eject syncs /tmp/.cmu-mounts + /sys/class/block/<slot>
+            stick = root / "usb_stick"
+            stick.mkdir()
+            (stick / "hello.txt").write_text("hi\n")
+            runner.usb.insert(stick, slot="sda1")
+            mounts_txt = (runner.guest_tmp / ".cmu-mounts").read_text()
+            self.assertIn("/dev/sda1 /tmp/mnt/sda1 vfat rw", mounts_txt)
+            self.assertTrue((runner.guest_tmp / "sys/class/block/sda1").is_dir())
+            runner.usb.eject("sda1")
+            mounts_txt2 = (runner.guest_tmp / ".cmu-mounts").read_text()
+            self.assertNotIn("/tmp/mnt/sda1", mounts_txt2)
+            self.assertFalse((runner.guest_tmp / "sys/class/block/sda1").exists())
 
     def test_patch_dbus_conf_strips_user_and_tcp_listen(self) -> None:
         raw = (
