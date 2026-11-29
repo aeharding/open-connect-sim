@@ -616,6 +616,7 @@ class NativeSession:
         boot_gen = self._boot_gen
         tapped = False
         gui_apps_ready = False
+        quicktranlogo_stopped = False
         quicktranlogo_fallback_started = False
         client = NativeControlClient(self.ctrl_sock, timeout=5.0)
 
@@ -630,13 +631,12 @@ class NativeSession:
                 if self.cfg.verbose:
                     print(f"[warn] auto-agree tap failed: {e}", file=sys.stderr, flush=True)
 
-        def on_quicktranlogo_home_fallback() -> None:
+        def on_quicktranlogo_home_fallback(delay_sec: float) -> None:
             # When Info-level syslog is suppressed (e.g. Open Connect base=1 startup
-            # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced, but
-            # syssettingsApp.js still emits "Update clock time:" at Warn level once
-            # GuiFramework initializes apps, followed 2-5s later by SM's Warn line when
-            # jciMMUI stops quicktranlogo at the Disclaimer -> HomeScreen transition.
-            time.sleep(1.8)
+            # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced.
+            # Require BOTH syssettingsApp's Warn "Update clock time:" AND SM's Warn
+            # quicktranlogo stop in either order before marking Home Screen ready.
+            time.sleep(delay_sec)
             if self._stop_ev.is_set() or self._boot_gen != boot_gen or self._home_ev.is_set():
                 return
             dt_now = time.monotonic() - self._t0
@@ -645,8 +645,14 @@ class NativeSession:
             print(f"[+{dt_now:.2f}s] Mazda Connect Home Screen ready!", flush=True)
             self._home_ev.set()
 
+        def maybe_arm_fallback(delay_sec: float) -> None:
+            nonlocal quicktranlogo_fallback_started
+            if gui_apps_ready and quicktranlogo_stopped and not quicktranlogo_fallback_started and not self._home_ev.is_set():
+                quicktranlogo_fallback_started = True
+                threading.Thread(target=on_quicktranlogo_home_fallback, args=(delay_sec,), daemon=True).start()
+
         def loop() -> None:
-            nonlocal tapped, gui_apps_ready, quicktranlogo_fallback_started
+            nonlocal tapped, gui_apps_ready, quicktranlogo_stopped
             while not self._stop_ev.is_set() and self._boot_gen == boot_gen:
                 try:
                     raw = s.recv(4096)
@@ -666,6 +672,7 @@ class NativeSession:
                     print(f"[+{dt:.2f}s] SYSTEM_NormalState reached", flush=True)
                 elif "Update clock time:" in line:
                     gui_apps_ready = True
+                    maybe_arm_fallback(3.5)
                 elif "template transition complete for Dialog3Tmplt1" in line:
                     gui_apps_ready = True
                     if self.disclaimer_sec is None:
@@ -681,14 +688,9 @@ class NativeSession:
                     if not self._home_ev.is_set():
                         print(f"[+{dt:.2f}s] Mazda Connect Home Screen ready!", flush=True)
                         self._home_ev.set()
-                elif (
-                    gui_apps_ready
-                    and "Tried to stop a service (quicktranlogo) that is already stopped" in line
-                    and not quicktranlogo_fallback_started
-                    and not self._home_ev.is_set()
-                ):
-                    quicktranlogo_fallback_started = True
-                    threading.Thread(target=on_quicktranlogo_home_fallback, daemon=True).start()
+                elif "Tried to stop a service (quicktranlogo) that is already stopped" in line:
+                    quicktranlogo_stopped = True
+                    maybe_arm_fallback(1.8)
 
         t = threading.Thread(target=loop, daemon=True)
         t.start()
