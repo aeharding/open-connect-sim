@@ -215,7 +215,7 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             paths = SimPaths(Path(td) / "state")
-            runner = NativeSession(paths, NativeConfig())
+            runner = NativeSession(paths, NativeConfig(auto_agree=False))
             runner.guest_tmp.mkdir(parents=True, exist_ok=True)
             runner._t0 = time.monotonic()
             runner._boot_gen = 1
@@ -230,9 +230,37 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 time.sleep(2.1)
                 self.assertFalse(runner._home_ev.is_set())
 
-                # Once Update clock time arrives, latched quicktranlogo arms fallback cleanly
+                # Once Update clock time arrives on Warn-only boot, latched quicktranlogo arms fallback
                 sock.sendto(b"<12>GUI_SYSSETTINGS: Update clock time: 0 : 19", str(runner.log_sock))
                 self.assertTrue(runner._home_ev.wait(timeout=5.0))
+                sock.close()
+            finally:
+                runner.stop()
+
+    def test_syslog_quicktranlogo_fallback_blocked_when_auto_agree_or_info_logs(self) -> None:
+        import socket
+        import time
+        from cmu_sim.native_user import NativeConfig, NativeSession
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SimPaths(Path(td) / "state")
+            runner = NativeSession(paths, NativeConfig(auto_agree=True))
+            runner.guest_tmp.mkdir(parents=True, exist_ok=True)
+            runner._t0 = time.monotonic()
+            runner._boot_gen = 1
+            runner._start_syslog_listener()
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                sock.sendto(b"<14>SYS: SYSTEM_NormalState StateEnter", str(runner.log_sock))
+                sock.sendto(
+                    b"<12>SM: Tried to stop a service (quicktranlogo) that is already stopped",
+                    str(runner.log_sock),
+                )
+                sock.sendto(b"<12>GUI_SYSSETTINGS: Update clock time: 0 : 19", str(runner.log_sock))
+                # Must NOT fire prematurely before real MainMenuTmplt1 on stock/auto_agree boots
+                self.assertFalse(runner._home_ev.wait(timeout=4.0))
+                sock.sendto(b"<14>GUI: template transition complete for MainMenuTmplt1", str(runner.log_sock))
+                self.assertTrue(runner._home_ev.wait(timeout=2.0))
                 sock.close()
             finally:
                 runner.stop()
