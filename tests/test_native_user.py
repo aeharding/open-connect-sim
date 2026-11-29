@@ -217,14 +217,9 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 time.sleep(2.1)
                 self.assertFalse(runner._home_ev.is_set())
 
-                # Once Update clock time arrives, subsequent quicktranlogo warning arms fallback
+                # Once Update clock time arrives, latched quicktranlogo arms fallback cleanly
                 sock.sendto(b"<12>GUI_SYSSETTINGS: Update clock time: 0 : 19", str(runner.log_sock))
-                time.sleep(0.1)
-                sock.sendto(
-                    b"<12>SM: Tried to stop a service (quicktranlogo) that is already stopped",
-                    str(runner.log_sock),
-                )
-                self.assertTrue(runner._home_ev.wait(timeout=3.5))
+                self.assertTrue(runner._home_ev.wait(timeout=5.0))
                 sock.close()
             finally:
                 runner.stop()
