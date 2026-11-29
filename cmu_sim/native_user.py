@@ -358,6 +358,7 @@ class NativeSession:
         self._rootfs_dir: Optional[Path] = None
         self.disclaimer_sec: Optional[float] = None
         self.home_sec: Optional[float] = None
+        self._boot_diag: dict[str, object] = {}
 
     def _validate_prereqs(self) -> tuple[Path, Path, Path]:
         if not shutil.which("bwrap"):
@@ -618,11 +619,23 @@ class NativeSession:
         self._log_srv = s
 
         boot_gen = self._boot_gen
+        auto_agree = bool(self.cfg.auto_agree)
         tapped = False
         gui_apps_ready = False
         quicktranlogo_stopped = False
         quicktranlogo_fallback_started = False
         info_logs_seen = False
+        diag: dict[str, object] = {
+            "auto_agree": auto_agree,
+            "normal_state": False,
+            "disclaimer": False,
+            "info_logs": False,
+            "gui_apps": False,
+            "quicktranlogo": False,
+            "ws_error": False,
+            "sm_restarts": 0,
+        }
+        self._boot_diag = diag
         client = NativeControlClient(self.ctrl_sock, timeout=5.0)
 
         def on_disclaimer() -> None:
@@ -647,7 +660,7 @@ class NativeSession:
                 self._stop_ev.is_set()
                 or self._boot_gen != boot_gen
                 or self._home_ev.is_set()
-                or self.cfg.auto_agree
+                or auto_agree
                 or info_logs_seen
             ):
                 return
@@ -660,7 +673,7 @@ class NativeSession:
         def maybe_arm_fallback(delay_sec: float) -> None:
             nonlocal quicktranlogo_fallback_started
             if (
-                not self.cfg.auto_agree
+                not auto_agree
                 and not info_logs_seen
                 and gui_apps_ready
                 and quicktranlogo_stopped
@@ -669,6 +682,8 @@ class NativeSession:
             ):
                 quicktranlogo_fallback_started = True
                 threading.Thread(target=on_quicktranlogo_home_fallback, args=(delay_sec,), daemon=True).start()
+
+        tracked_svcs = ("Opera", "jciMMUI", "jciAppsdk", "jciDbapi", "system_mazda_my14")
 
         def loop() -> None:
             nonlocal tapped, gui_apps_ready, quicktranlogo_stopped, info_logs_seen
@@ -689,22 +704,30 @@ class NativeSession:
                         print(f"[+{dt:.2f}s] [syslog] {line}", flush=True)
                 if "SYSTEM_NormalState" in line and "StateEnter" in line:
                     info_logs_seen = True
+                    diag["info_logs"] = True
+                    diag["normal_state"] = True
                     print(f"[+{dt:.2f}s] SYSTEM_NormalState reached", flush=True)
                 elif "Update clock time:" in line:
                     gui_apps_ready = True
+                    diag["gui_apps"] = True
                     maybe_arm_fallback(3.5)
                 elif "template transition complete for Dialog3Tmplt1" in line:
                     info_logs_seen = True
                     gui_apps_ready = True
+                    diag["info_logs"] = True
+                    diag["gui_apps"] = True
+                    diag["disclaimer"] = True
                     if self.disclaimer_sec is None:
                         self.disclaimer_sec = dt
                     print(f"[+{dt:.2f}s] Disclaimer screen ready", flush=True)
-                    if self.cfg.auto_agree and not tapped:
+                    if auto_agree and not tapped:
                         tapped = True
                         threading.Thread(target=on_disclaimer, daemon=True).start()
                 elif "template transition complete for MainMenuTmplt1" in line:
                     info_logs_seen = True
                     gui_apps_ready = True
+                    diag["info_logs"] = True
+                    diag["gui_apps"] = True
                     if self.home_sec is None:
                         self.home_sec = dt
                     if not self._home_ev.is_set():
@@ -712,11 +735,20 @@ class NativeSession:
                         self._home_ev.set()
                 elif "Tried to stop a service (quicktranlogo) that is already stopped" in line:
                     quicktranlogo_stopped = True
+                    diag["quicktranlogo"] = True
                     maybe_arm_fallback(1.8)
-                elif "jciMMUI" in line and "retry_count[0]" in line:
-                    print(f"[+{dt:.2f}s] SM exhausted jciMMUI retries", flush=True)
-                elif "jciMMUI" in line and "restarted" in line:
-                    print(f"[+{dt:.2f}s] SM restarted jciMMUI", flush=True)
+                elif "Websocket Closed Error" in line or "retry limit reached" in line:
+                    diag["ws_error"] = True
+                    print(f"[+{dt:.2f}s] GUI WebSocket error observed", flush=True)
+                else:
+                    for svc in tracked_svcs:
+                        if svc in line and "retry_count[0]" in line:
+                            print(f"[+{dt:.2f}s] SM exhausted {svc} retries", flush=True)
+                            break
+                        if svc in line and "restarted" in line:
+                            diag["sm_restarts"] = int(diag["sm_restarts"]) + 1
+                            print(f"[+{dt:.2f}s] SM restarted {svc}", flush=True)
+                            break
 
         t = threading.Thread(target=loop, daemon=True)
         t.start()
@@ -954,6 +986,54 @@ class NativeSession:
         )
         return self.exec(cmd, timeout=timeout)
 
+    def _format_boot_timeout_diag(self) -> str:
+        """Return a clean-room, single-line numeric/boolean boot readiness summary."""
+        import re
+
+        d = dict(self._boot_diag)
+        parts = [
+            f"normal_state={int(bool(d.get('normal_state')))}",
+            f"disclaimer={int(bool(d.get('disclaimer')))}",
+            f"info_logs={int(bool(d.get('info_logs')))}",
+            f"gui_apps={int(bool(d.get('gui_apps')))}",
+            f"quicktranlogo={int(bool(d.get('quicktranlogo')))}",
+            f"auto_agree={int(bool(d.get('auto_agree')))}",
+            f"ws_error={int(bool(d.get('ws_error')))}",
+            f"sm_restarts={int(d.get('sm_restarts', 0))}",
+        ]
+        if self.exec_sock.exists():
+            probe_cmd = (
+                "o=0; m=0; a=0; d=0; s=0; "
+                "for f in /proc/[0-9]*/cmdline; do "
+                'c=$(tr "\\0" " " < "$f" 2>/dev/null) || continue; '
+                'case "$c" in '
+                '*"procs=opera:"*) ;; '
+                '*"/jci/opera/opera"*) o=$((o+1));; '
+                '*"svcjcimmui.so"*|*"/feature/mmui.so"*) m=$((m+1));; '
+                '*"svcjciappsdk.so"*) a=$((a+1));; '
+                '*"svcjcidbapi.so"*) d=$((d+1));; '
+                '*"svcjciblmsystem.so"*) s=$((s+1));; '
+                "esac; done; "
+                'printf "procs=opera:%d,mmui:%d,appsdk:%d,dbapi:%d,sys:%d " "$o" "$m" "$a" "$d" "$s"; '
+                "/bin/busybox awk 'BEGIN{l0=e0=l1=e1=l2=e2=0} NR>1{"
+                'split($2,a,":"); p=a[2]; st=$4; '
+                'if(p=="0A8C"){if(st=="0A")l0++; else if(st=="01")e0++} '
+                'else if(p=="0A8D"){if(st=="0A")l1++; else if(st=="01")e1++} '
+                'else if(p=="0A8E"){if(st=="0A")l2++; else if(st=="01")e2++}} '
+                'END{printf "ports=2700:%dL/%dE,2701:%dL/%dE,2702:%dL/%dE",l0,e0,l1,e1,l2,e2}\' '
+                "/proc/net/tcp 2>/dev/null"
+            )
+            try:
+                res = self.exec(probe_cmd, timeout=3.0)
+                out = res.output.strip()
+                if res.returncode == 0 and re.fullmatch(
+                    r"procs=[a-z0-9:,]+ ports=[0-9LE:/,]+", out
+                ):
+                    parts.append(out)
+            except Exception:
+                parts.append("probe=unavailable")
+        return " ".join(parts)
+
     def start(
         self,
         *,
@@ -1039,7 +1119,10 @@ class NativeSession:
                 if self._hostgl and self._hostgl.poll() is not None:
                     raise RuntimeError(f"cmu-hostgl-native exited prematurely (rc={self._hostgl.returncode})")
                 time.sleep(0.1)
-            raise TimeoutError(f"Timed out after {home_timeout}s waiting for Mazda Connect Home Screen")
+            diag = self._format_boot_timeout_diag()
+            raise TimeoutError(
+                f"Timed out after {home_timeout}s waiting for Mazda Connect Home Screen ({diag})"
+            )
 
     def reboot(
         self,

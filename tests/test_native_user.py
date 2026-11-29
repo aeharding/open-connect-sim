@@ -111,6 +111,7 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertIn('autorun="no"', xml_out)
         self.assertIn('name="opera_ready_gate"', xml_out)
         svcs = {el.attrib["name"]: el.attrib for el in ET.fromstring(xml_out).findall(".//service")}
+        self.assertEqual(svcs["Opera"].get("retry_count"), "5")
         self.assertEqual(svcs["jciMMUI"].get("retry_count"), "20")
         self.assertEqual(svcs["system_mazda_my14"].get("retry_count"), "10")
         self.assertIn("--lvds_timeout=300", svcs["system_mazda_my14"].get("args", ""))
@@ -262,6 +263,37 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 sock.sendto(b"<14>GUI: template transition complete for MainMenuTmplt1", str(runner.log_sock))
                 self.assertTrue(runner._home_ev.wait(timeout=2.0))
                 sock.close()
+            finally:
+                runner.stop()
+
+    def test_boot_timeout_diag_tracks_syslog_state_and_formats_cleanly(self) -> None:
+        import socket
+        import time
+        from cmu_sim.native_user import NativeConfig, NativeSession
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SimPaths(Path(td) / "state")
+            runner = NativeSession(paths, NativeConfig(auto_agree=True))
+            runner.guest_tmp.mkdir(parents=True, exist_ok=True)
+            runner._t0 = time.monotonic()
+            runner._boot_gen = 1
+            runner._start_syslog_listener()
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                sock.sendto(b"<14>SYS: SYSTEM_NormalState StateEnter", str(runner.log_sock))
+                sock.sendto(b"<11>SM: Opera restarted count[4]", str(runner.log_sock))
+                sock.sendto(b"<11>GUI: Websocket Closed Error", str(runner.log_sock))
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not runner._boot_diag.get("ws_error"):
+                    time.sleep(0.05)
+                sock.close()
+                diag = runner._format_boot_timeout_diag()
+                self.assertIn("normal_state=1", diag)
+                self.assertIn("disclaimer=0", diag)
+                self.assertIn("info_logs=1", diag)
+                self.assertIn("auto_agree=1", diag)
+                self.assertIn("ws_error=1", diag)
+                self.assertIn("sm_restarts=1", diag)
             finally:
                 runner.stop()
 
