@@ -102,10 +102,16 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             self.assertTrue((paths.rootfs_dir / "opt").is_dir())
 
     def test_build_native_sm_conf_disables_nativegui(self) -> None:
+        import xml.etree.ElementTree as ET
+
         xml_out = build_native_sm_conf(SAMPLE_SM_XML, opera_settle_sec=1)
         self.assertIn('name="jciNativegui"', xml_out)
         self.assertIn('autorun="no"', xml_out)
         self.assertIn('name="opera_ready_gate"', xml_out)
+        svcs = {el.attrib["name"]: el.attrib for el in ET.fromstring(xml_out).findall(".//service")}
+        self.assertEqual(svcs["jciMMUI"].get("retry_count"), "20")
+        self.assertEqual(svcs["system_mazda_my14"].get("retry_count"), "10")
+        self.assertIn("--lvds_timeout=300", svcs["system_mazda_my14"].get("args", ""))
 
     def test_build_native_sm_conf_preserves_open_connect_settings_and_tranlogo(self) -> None:
         sm_with_oc = SAMPLE_SM_XML.replace(

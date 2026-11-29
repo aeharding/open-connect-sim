@@ -240,7 +240,7 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
         if name == "Opera":
             el.set("path", "/opt/cmu-lab-gl/bin/opera-lab-wrapper.sh")
         elif name == "jciMMUI":
-            el.set("retry_count", "5")
+            el.set("retry_count", "20")
         elif name == "audio_manager":
             for dep in list(el.findall("dependency")):
                 el.remove(dep)
@@ -255,6 +255,9 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
             continue
         elif name == "system_mazda_my14":
             el.set("args", "--lvds_timeout=300 --audio_timeout=300 --tau_timeout=300 --save_timeout=60000 --hub_type=1")
+            el.set("retry_count", "10")
+        elif name in ("jciBLMSettings", "jciAppsdk", "jciDbapi", "jciBLMTIME"):
+            el.set("retry_count", "10")
         elif name == "tranlogo":
             el.set("path", "/bin/true")
             el.set("args", "")

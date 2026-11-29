@@ -691,6 +691,10 @@ class NativeSession:
                 elif "Tried to stop a service (quicktranlogo) that is already stopped" in line:
                     quicktranlogo_stopped = True
                     maybe_arm_fallback(1.8)
+                elif "jciMMUI" in line and "restarted" in line:
+                    print(f"[+{dt:.2f}s] SM restarted jciMMUI", flush=True)
+                elif "jciMMUI" in line and "retry_count[0]" in line:
+                    print(f"[+{dt:.2f}s] SM exhausted jciMMUI retries", flush=True)
 
         t = threading.Thread(target=loop, daemon=True)
         t.start()
