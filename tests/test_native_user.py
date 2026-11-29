@@ -281,6 +281,11 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             try:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
                 sock.sendto(b"<14>SYS: SYSTEM_NormalState StateEnter", str(runner.log_sock))
+                sock.sendto(
+                    b"<14>GUI: * * * * * GUI Settings are received  Sending Global.InitGui event to MMUI. * * * * *",
+                    str(runner.log_sock),
+                )
+                sock.sendto(b"<14>GUI: template transition complete for NoCtrlTmplt1", str(runner.log_sock))
                 sock.sendto(b"<11>SM: Opera restarted count[4]", str(runner.log_sock))
                 sock.sendto(b"<11>GUI: Websocket Closed Error", str(runner.log_sock))
                 deadline = time.monotonic() + 2.0
@@ -289,13 +294,44 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 sock.close()
                 diag = runner._format_boot_timeout_diag()
                 self.assertIn("normal_state=1", diag)
+                self.assertIn("init_gui=1", diag)
                 self.assertIn("disclaimer=0", diag)
+                self.assertIn("tmplt=1", diag)
                 self.assertIn("info_logs=1", diag)
                 self.assertIn("auto_agree=1", diag)
                 self.assertIn("ws_error=1", diag)
                 self.assertIn("sm_restarts=1", diag)
             finally:
                 runner.stop()
+
+    def test_audio_stub_template_syntax_and_tcp_readiness_awk(self) -> None:
+        from cmu_sim.overlay import AUDIO_STUB_TEMPLATE
+
+        # Shell syntax check
+        r_sh = subprocess.run(["sh", "-n"], input=AUDIO_STUB_TEMPLATE, text=True, capture_output=True)
+        self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+        self.assertIn("0A8C", AUDIO_STUB_TEMPLATE)
+        self.assertIn("0AF0", AUDIO_STUB_TEMPLATE)
+        self.assertIn("0ACE", AUDIO_STUB_TEMPLATE)
+
+        # Verify the embedded awk predicate on synthetic /proc/net/tcp tables
+        awk_prog = AUDIO_STUB_TEMPLATE.split("/bin/busybox awk '", 1)[1].split("' /proc/net/tcp", 1)[0]
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+        ready_tcp = header + (
+            "   0: 0100007F:0A8C 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0\n"
+            "   1: 0100007F:0A8C 0100007F:C001 01 00000000:00000000 00:00000000 00000000 0\n"
+            "   2: 0100007F:0AF0 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0\n"
+            "   3: 0100007F:0ACE 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0\n"
+        )
+        not_ready_tcp = header + (
+            "   0: 0100007F:0A8C 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0\n"
+            "   2: 0100007F:0AF0 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0\n"
+            "   3: 0100007F:0ACE 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0\n"
+        )
+        r_ok = subprocess.run(["awk", awk_prog], input=ready_tcp, text=True, capture_output=True)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        r_wait = subprocess.run(["awk", awk_prog], input=not_ready_tcp, text=True, capture_output=True)
+        self.assertNotEqual(r_wait.returncode, 0)
 
     def test_patch_dbus_conf_strips_user_and_tcp_listen(self) -> None:
         raw = (

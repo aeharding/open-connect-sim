@@ -628,7 +628,9 @@ class NativeSession:
         diag: dict[str, object] = {
             "auto_agree": auto_agree,
             "normal_state": False,
+            "init_gui": False,
             "disclaimer": False,
+            "tmplt_count": 0,
             "info_logs": False,
             "gui_apps": False,
             "quicktranlogo": False,
@@ -707,6 +709,10 @@ class NativeSession:
                     diag["info_logs"] = True
                     diag["normal_state"] = True
                     print(f"[+{dt:.2f}s] SYSTEM_NormalState reached", flush=True)
+                elif "Sending Global.InitGui event to MMUI" in line:
+                    info_logs_seen = True
+                    diag["info_logs"] = True
+                    diag["init_gui"] = True
                 elif "Update clock time:" in line:
                     gui_apps_ready = True
                     diag["gui_apps"] = True
@@ -717,6 +723,7 @@ class NativeSession:
                     diag["info_logs"] = True
                     diag["gui_apps"] = True
                     diag["disclaimer"] = True
+                    diag["tmplt_count"] = int(diag["tmplt_count"]) + 1
                     if self.disclaimer_sec is None:
                         self.disclaimer_sec = dt
                     print(f"[+{dt:.2f}s] Disclaimer screen ready", flush=True)
@@ -728,11 +735,18 @@ class NativeSession:
                     gui_apps_ready = True
                     diag["info_logs"] = True
                     diag["gui_apps"] = True
+                    diag["tmplt_count"] = int(diag["tmplt_count"]) + 1
                     if self.home_sec is None:
                         self.home_sec = dt
                     if not self._home_ev.is_set():
                         print(f"[+{dt:.2f}s] Mazda Connect Home Screen ready!", flush=True)
                         self._home_ev.set()
+                elif "template transition complete for " in line:
+                    info_logs_seen = True
+                    gui_apps_ready = True
+                    diag["info_logs"] = True
+                    diag["gui_apps"] = True
+                    diag["tmplt_count"] = int(diag["tmplt_count"]) + 1
                 elif "Tried to stop a service (quicktranlogo) that is already stopped" in line:
                     quicktranlogo_stopped = True
                     diag["quicktranlogo"] = True
@@ -993,7 +1007,9 @@ class NativeSession:
         d = dict(self._boot_diag)
         parts = [
             f"normal_state={int(bool(d.get('normal_state')))}",
+            f"init_gui={int(bool(d.get('init_gui')))}",
             f"disclaimer={int(bool(d.get('disclaimer')))}",
+            f"tmplt={int(d.get('tmplt_count', 0))}",
             f"info_logs={int(bool(d.get('info_logs')))}",
             f"gui_apps={int(bool(d.get('gui_apps')))}",
             f"quicktranlogo={int(bool(d.get('quicktranlogo')))}",
@@ -1018,9 +1034,9 @@ class NativeSession:
                 "/bin/busybox awk 'BEGIN{l0=e0=l1=e1=l2=e2=0} NR>1{"
                 'split($2,a,":"); p=a[2]; st=$4; '
                 'if(p=="0A8C"){if(st=="0A")l0++; else if(st=="01")e0++} '
-                'else if(p=="0A8D"){if(st=="0A")l1++; else if(st=="01")e1++} '
-                'else if(p=="0A8E"){if(st=="0A")l2++; else if(st=="01")e2++}} '
-                'END{printf "ports=2700:%dL/%dE,2701:%dL/%dE,2702:%dL/%dE",l0,e0,l1,e1,l2,e2}\' '
+                'else if(p=="0AF0"){if(st=="0A")l1++; else if(st=="01")e1++} '
+                'else if(p=="0ACE"){if(st=="0A")l2++; else if(st=="01")e2++}} '
+                'END{printf "ports=2700:%dL/%dE,2800:%dL/%dE,2766:%dL/%dE",l0,e0,l1,e1,l2,e2}\' '
                 "/proc/net/tcp 2>/dev/null"
             )
             try:

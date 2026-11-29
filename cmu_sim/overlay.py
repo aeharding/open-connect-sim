@@ -141,6 +141,27 @@ exec /jci/opera/opera "$@" --noHWAccel --noWatchdogs >> /dev/console 2>&1
 
 AUDIO_STUB_TEMPLATE = """#!/bin/sh
 /bin/busybox mkdir -p /tmp/dbus
+# Wait until jciMMUI (:2700=0x0A8C) is listening with an established Opera
+# WebSocket and jciAppsdk (:2800=0x0AF0) + jciDbapi (:2766=0x0ACE) are
+# listening, then settle briefly so jciMMUI finishes subscribing to
+# system_mazda_my14 before SYSTEM_NormalState is broadcast (bounded 10s).
+i=0
+while [ $i -lt 50 ]; do
+    if /bin/busybox awk '
+        NR>1 {
+            split($2,a,":"); p=a[2]; st=$4;
+            if (p=="0A8C") { if (st=="0A") ml=1; else if (st=="01") me=1; }
+            else if (p=="0AF0" && st=="0A") al=1;
+            else if (p=="0ACE" && st=="0A") dl=1;
+        }
+        END { exit !(ml && me && al && dl) }
+    ' /proc/net/tcp 2>/dev/null; then
+        break
+    fi
+    /bin/busybox usleep 200000
+    i=$((i + 1))
+done
+/bin/busybox usleep 1000000
 : > /tmp/dbus/com.xsembedded.service.AudioManagement
 exec /bin/busybox sleep 999999
 """
