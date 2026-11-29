@@ -53,6 +53,7 @@ def _make_mock_up(up_path: Path) -> None:
         add_bytes("jci/sm/sm.conf", SAMPLE_SM_XML.encode("utf-8"))
         add_bytes("jci/gui/apps/system/js/systemApp.js", b"// app\n")
         add_bytes("jci/nng/huge_map.fbl", b"X" * 1024)
+        add_bytes("jci/nng/NNG_debugging_OFF.ini", b"!version:0\n")
 
         sym = tarfile.TarInfo(name="var")
         sym.type = tarfile.SYMTYPE
@@ -76,6 +77,7 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             self.assertTrue(mf["kernel_extracted"])
             self.assertTrue((paths.rootfs_dir / "jci/gui/apps/system/js/systemApp.js").is_file())
             self.assertFalse((paths.rootfs_dir / "jci/nng/huge_map.fbl").exists())
+            self.assertTrue((paths.rootfs_dir / "jci/nng/NNG_debugging_OFF.ini").is_file())
             for mp in ("opt", "config-mfg", "sys", "proc", "dev", "tmp"):
                 self.assertTrue((paths.rootfs_dir / mp).is_dir(), mp)
             self.assertTrue((paths.rootfs_dir / "var").is_symlink())
@@ -117,6 +119,9 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         sm_with_oc = SAMPLE_SM_XML.replace(
             "</services>",
             '    <service type="process" name="tranlogo" path="/jci/gui/tranlogo" ready_flag="/var/run/tranlogo_ready_flag" autorun="no"/>\n'
+            '    <service type="process" name="open_connect_nng" path="/bin/busybox" args="sh /tmp/open-connect/feature/nng-speed.sh" autorun="yes">\n'
+            '      <dependency type="service" value="stage_navi"/>\n'
+            '    </service>\n'
             '    <service type="process" name="open_connect_settings" path="/bin/sh" args="/tmp/open-connect/service.sh boot" autorun="yes">\n'
             '      <dependency type="service" value="stage_3"/>\n'
             '    </service>\n'
@@ -124,8 +129,10 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         )
         xml_out = build_native_sm_conf(sm_with_oc, opera_settle_sec=1)
         self.assertIn('name="open_connect_settings"', xml_out)
+        self.assertIn('name="open_connect_nng"', xml_out)
         self.assertIn('value="jciMMUI"', xml_out)
         self.assertNotIn('value="stage_3"', xml_out)
+        self.assertNotIn('value="stage_navi"', xml_out)
         self.assertIn('name="tranlogo"', xml_out)
         self.assertIn('path="/bin/true"', xml_out)
         self.assertNotIn('ready_flag="/var/run/tranlogo_ready_flag"', xml_out)
@@ -274,6 +281,7 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             cmd = runner._build_bwrap_cmd(rootfs, root / "qemu-arm")
             self.assertIn("--clearenv", cmd)
             self.assertIn("unset WAYLAND_DISPLAY DISPLAY", NATIVE_INIT_SCRIPT)
+            self.assertIn("/config-mfg/passwd", NATIVE_INIT_SCRIPT)
 
     def test_compute_mod_binds_modes(self) -> None:
         with tempfile.TemporaryDirectory() as td:

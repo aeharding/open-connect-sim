@@ -91,6 +91,10 @@ export WAYLAND_IVI_SURFACE_ID=2
 
 echo "export JCI_SERVICE_BUS=$JCI_SERVICE_BUS JCI_HMI_BUS=$JCI_HMI_BUS" > /tmp/dbus.env
 echo "$JCI_HMI_BUS" > /tmp/var/run/dbus/v4lcapture.address
+if [ ! -f /config-mfg/passwd ] && [ -f /jci/integration/config-mfg-bak/passwd ]; then
+    /bin/busybox cp /jci/integration/config-mfg-bak/passwd /config-mfg/passwd 2>/dev/null || true
+    /bin/busybox chmod 644 /config-mfg/passwd 2>/dev/null || true
+fi
 
 if [ -x /opt/cmu-lab-gl/bin/cmu-exec-agent ]; then
     LD_PRELOAD=/opt/cmu-lab-gl/lib/libcmu-user-compat.so /opt/cmu-lab-gl/bin/cmu-exec-agent unix:/tmp/cmu-exec.sock >/tmp/exec-agent.log 2>&1 &
@@ -691,10 +695,10 @@ class NativeSession:
                 elif "Tried to stop a service (quicktranlogo) that is already stopped" in line:
                     quicktranlogo_stopped = True
                     maybe_arm_fallback(1.8)
-                elif "jciMMUI" in line and "restarted" in line:
-                    print(f"[+{dt:.2f}s] SM restarted jciMMUI", flush=True)
                 elif "jciMMUI" in line and "retry_count[0]" in line:
                     print(f"[+{dt:.2f}s] SM exhausted jciMMUI retries", flush=True)
+                elif "jciMMUI" in line and "restarted" in line:
+                    print(f"[+{dt:.2f}s] SM restarted jciMMUI", flush=True)
 
         t = threading.Thread(target=loop, daemon=True)
         t.start()

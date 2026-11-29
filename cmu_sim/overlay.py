@@ -219,13 +219,14 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
 
     keep = {"dbus_hmi", "dbus_service", "lvds_service", "vim_app", "tranlogo", "opera_ready_gate", "audio_manager"}
     stack = ["Opera", "jciMMUI", "system_mazda_my14", "jciNativegui", "jciAppsdk", "jciDbapi", "jciBLMTIME"]
-    if "open_connect_settings" in svc_map:
-        oc_el = svc_map["open_connect_settings"][0]
-        for dep in list(oc_el.findall("dependency")):
-            oc_el.remove(dep)
-        ET.SubElement(oc_el, "dependency", {"type": "service", "value": "jciMMUI"})
-        svc_map["open_connect_settings"] = (oc_el, ["jciMMUI"])
-        keep.add("open_connect_settings")
+    for oc_name in ("open_connect_settings", "open_connect_nng"):
+        if oc_name in svc_map:
+            oc_el = svc_map[oc_name][0]
+            for dep in list(oc_el.findall("dependency")):
+                oc_el.remove(dep)
+            ET.SubElement(oc_el, "dependency", {"type": "service", "value": "jciMMUI"})
+            svc_map[oc_name] = (oc_el, ["jciMMUI"])
+            keep.add(oc_name)
     while stack:
         n = stack.pop()
         if n in keep or n not in svc_map:
