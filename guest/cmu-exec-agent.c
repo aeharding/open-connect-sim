@@ -178,6 +178,7 @@ static void handle_exec(int sfd, int active_write_fd, const char *b64_cmd) {
         return;
     }
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
         if (sfd >= 0) close(sfd);
         if (active_write_fd >= 0) close(active_write_fd);
         close(pipefd[0]);
