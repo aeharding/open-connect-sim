@@ -11,6 +11,7 @@ Linux kernel with:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
@@ -336,6 +337,9 @@ class NativeSession:
 
         self._stop_ev = threading.Event()
         self._home_ev = threading.Event()
+        self._boot_gen = 0
+        self._boot_error: Optional[str] = None
+        self._threads: list[threading.Thread] = []
         self._t0 = 0.0
         self._xvfb: Optional[subprocess.Popen] = None
         self._hostgl: Optional[subprocess.Popen] = None
@@ -404,34 +408,46 @@ class NativeSession:
                 "/dev/ffx01p1 / relfs ro,noatime 0 0",
                 "/dev/mmcblk0p2 /tmp/mnt/data_persist relfs rw,noatime 0 0",
             ]
-            # Preserve current "/" rw/ro mode if .cmu-mounts already exists
             mounts_file = self.guest_tmp / ".cmu-mounts"
-            if mounts_file.is_file():
+            lock_file = self.guest_tmp / ".cmu-mounts.lock"
+            with lock_file.open("a+") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 try:
-                    for ln in mounts_file.read_text().splitlines():
-                        if ln.startswith("/dev/ffx01p1 / relfs "):
-                            mount_lines[1] = ln
-                            break
-                except OSError:
-                    pass
+                    existing_usb: dict[str, str] = {}
+                    if mounts_file.is_file():
+                        try:
+                            for ln in mounts_file.read_text().splitlines():
+                                if ln.startswith("/dev/ffx01p1 / relfs "):
+                                    mount_lines[1] = ln
+                                elif ln.startswith("/dev/sd") and " vfat " in ln:
+                                    parts = ln.split()
+                                    if len(parts) >= 2 and parts[1].startswith("/tmp/mnt/"):
+                                        existing_usb[parts[1].rsplit("/", 1)[-1]] = ln
+                        except OSError:
+                            pass
 
-            for idx, slot in enumerate(sorted(slots.keys()), start=1):
-                dev_id = f"1-{idx}"
-                devnum = self._usb_devnums.setdefault(slot, idx + 1)
-                dev_dir = usb_bus / dev_id
-                blk_dir = dev_dir / "block" / slot
-                blk_dir.mkdir(parents=True, exist_ok=True)
-                (dev_dir / "idVendor").write_text("0781\n")
-                (dev_dir / "idProduct").write_text("5583\n")
-                (dev_dir / "devnum").write_text(f"{devnum}\n")
-                (blk_cls / slot).symlink_to(f"../../bus/usb/devices/{dev_id}/block/{slot}")
-                mount_lines.append(
-                    f"/dev/{slot} /tmp/mnt/{slot} vfat rw,relatime,fmask=0022,dmask=0022 0 0"
-                )
+                    for idx, slot in enumerate(sorted(slots.keys()), start=1):
+                        dev_id = f"1-{idx}"
+                        devnum = self._usb_devnums.setdefault(slot, idx + 1)
+                        dev_dir = usb_bus / dev_id
+                        blk_dir = dev_dir / "block" / slot
+                        blk_dir.mkdir(parents=True, exist_ok=True)
+                        (dev_dir / "idVendor").write_text("0781\n")
+                        (dev_dir / "idProduct").write_text("5583\n")
+                        (dev_dir / "devnum").write_text(f"{devnum}\n")
+                        (blk_cls / slot).symlink_to(f"../../bus/usb/devices/{dev_id}/block/{slot}")
+                        mount_lines.append(
+                            existing_usb.get(
+                                slot,
+                                f"/dev/{slot} /tmp/mnt/{slot} vfat rw,relatime,fmask=0022,dmask=0022 0 0",
+                            )
+                        )
 
-            tmp_m = self.guest_tmp / ".cmu-mounts.tmp"
-            tmp_m.write_text("\n".join(mount_lines) + "\n")
-            os.replace(tmp_m, mounts_file)
+                    tmp_m = self.guest_tmp / ".cmu-mounts.tmp"
+                    tmp_m.write_text("\n".join(mount_lines) + "\n")
+                    os.replace(tmp_m, mounts_file)
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def _init_persistent_storage(self, rootfs_dir: Path) -> None:
         if self.persist_dir.exists():
@@ -597,13 +613,14 @@ class NativeSession:
         s.settimeout(0.25)
         self._log_srv = s
 
+        boot_gen = self._boot_gen
         tapped = False
         quicktranlogo_fallback_started = False
         client = NativeControlClient(self.ctrl_sock, timeout=5.0)
 
         def on_disclaimer() -> None:
             time.sleep(0.5)
-            if self._stop_ev.is_set():
+            if self._stop_ev.is_set() or self._boot_gen != boot_gen:
                 return
             try:
                 client.tap(400, 415)
@@ -618,7 +635,7 @@ class NativeSession:
             # SM still emits a Warn line when jciMMUI stops quicktranlogo at the exact
             # Disclaimer -> HomeScreen transition (~0.85s before crossfade finishes).
             time.sleep(1.8)
-            if self._stop_ev.is_set() or self._home_ev.is_set():
+            if self._stop_ev.is_set() or self._boot_gen != boot_gen or self._home_ev.is_set():
                 return
             dt_now = time.monotonic() - self._t0
             if self.home_sec is None:
@@ -628,12 +645,14 @@ class NativeSession:
 
         def loop() -> None:
             nonlocal tapped, quicktranlogo_fallback_started
-            while not self._stop_ev.is_set():
+            while not self._stop_ev.is_set() and self._boot_gen == boot_gen:
                 try:
                     raw = s.recv(4096)
                 except socket.timeout:
                     continue
                 except OSError:
+                    break
+                if self._boot_gen != boot_gen:
                     break
                 line = raw.decode("latin1", "replace").strip()
                 dt = time.monotonic() - self._t0
@@ -664,7 +683,9 @@ class NativeSession:
                     quicktranlogo_fallback_started = True
                     threading.Thread(target=on_quicktranlogo_home_fallback, daemon=True).start()
 
-        threading.Thread(target=loop, daemon=True).start()
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        self._threads.append(t)
 
     def _start_hostgl(self, hostgl_bin: Path) -> None:
         headless = self.cfg.headless or (not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"))
@@ -828,16 +849,28 @@ class NativeSession:
     def usb_host_path(self, slot: str = DEFAULT_USB_SLOT) -> Path:
         return self.usb.host_slot_path(slot)
 
-    def exec(self, command: str, *, timeout: float = 30.0) -> ExecResult:
+    def _wait_exec_sock(self, timeout: float = 10.0) -> None:
         deadline = time.monotonic() + min(timeout, 10.0)
         while not self.exec_sock.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
-        return ExecAgentClient(str(self.exec_sock)).exec(command, timeout=timeout)
+
+    def exec(self, command: str, *, timeout: float = 30.0) -> ExecResult:
+        self._wait_exec_sock(timeout)
+        deadline = time.monotonic() + min(timeout, 5.0)
+        while True:
+            try:
+                return ExecAgentClient(str(self.exec_sock)).exec(command, timeout=timeout)
+            except (ConnectionRefusedError, FileNotFoundError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
     def push_file(self, local_path: str | Path, guest_path: str) -> int:
+        self._wait_exec_sock()
         return ExecAgentClient(str(self.exec_sock)).push_file(local_path, guest_path)
 
     def push_dir(self, local_dir: str | Path, guest_root: str = "/") -> int:
+        self._wait_exec_sock()
         return ExecAgentClient(str(self.exec_sock)).push_dir(local_dir, guest_root)
 
     def set_acc(self, value: int) -> None:
@@ -894,6 +927,9 @@ class NativeSession:
         keep_usb: bool = False,
     ) -> None:
         rootfs_dir, qemu_user, hostgl_bin = self._validate_prereqs()
+        self._boot_gen += 1
+        self._boot_error = None
+        self._threads = []
         self._stop_ev.clear()
         self._home_ev.clear()
         self.disclaimer_sec = None
@@ -939,8 +975,9 @@ class NativeSession:
                     try:
                         self._handle_sm_cfg_request(src)
                     except Exception as exc:
-                        self._record_log(f"[+{time.monotonic() - self._t0:.2f}s] [error] sm_cfg_req failed: {exc}")
-                        (self.guest_tmp / ".cmu-sm-cfg-ready").write_text("1\n")
+                        self._boot_error = f"sm_cfg_req failed for {src}: {exc}"
+                        self._record_log(f"[+{time.monotonic() - self._t0:.2f}s] [error] {self._boot_error}")
+                        print(f"[+{time.monotonic() - self._t0:.2f}s] FATAL: {self._boot_error}", flush=True)
                 if (
                     self.cfg.verbose
                     or "CMU_SIM_BOOT" in line
@@ -950,11 +987,15 @@ class NativeSession:
                 ):
                     print(f"[+{time.monotonic() - self._t0:.2f}s] {line}", end="", flush=True)
 
-        threading.Thread(target=pump_guest, daemon=True).start()
+        t_guest = threading.Thread(target=pump_guest, daemon=True)
+        t_guest.start()
+        self._threads.append(t_guest)
 
         if wait_home:
             deadline = time.monotonic() + home_timeout
             while time.monotonic() < deadline:
+                if self._boot_error:
+                    raise RuntimeError(self._boot_error)
                 if self._home_ev.is_set():
                     return
                 if self._guest.poll() is not None:
@@ -988,6 +1029,7 @@ class NativeSession:
             self.cfg.auto_agree = old_auto
 
     def stop(self) -> None:
+        self._boot_gen += 1
         self._stop_ev.set()
         if self._viewer_cache is not None:
             try:
@@ -1033,6 +1075,9 @@ class NativeSession:
             except OSError:
                 pass
             self._log_srv = None
+        for t in self._threads:
+            t.join(timeout=1.5)
+        self._threads = []
 
     def run_interactive(self) -> int:
         old_sigint = signal.getsignal(signal.SIGINT)

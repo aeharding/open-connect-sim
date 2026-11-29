@@ -186,15 +186,19 @@ def cmd_build_hostgl(args: argparse.Namespace, paths: SimPaths) -> int:
 
 def _guest_helpers_stale(paths: SimPaths) -> bool:
     compat_so = paths.mesa_stage / "lib" / "libcmu-user-compat.so"
+    mmui_so = paths.mesa_stage / "lib" / "libcmu-mmui-nowatchdog.so"
+    exec_bin = paths.mesa_stage / "bin" / "cmu-exec-agent"
     hostgl_so = paths.mesa_stage / "hostgl" / "libGLESv2.so.2"
     egl_so = paths.mesa_stage / "hostgl" / "libEGL.so.1"
-    if not compat_so.is_file() or not hostgl_so.is_file() or not egl_so.is_file():
+    if not all(p.is_file() for p in (compat_so, mmui_so, exec_bin, hostgl_so, egl_so)):
         return True
     guest_dir = repo_root() / "guest"
     if not guest_dir.is_dir():
         return False
     checks = (
         (guest_dir / "cmu-user-compat.c", compat_so),
+        (guest_dir / "cmu-mmui-nowatchdog.c", mmui_so),
+        (guest_dir / "cmu-exec-agent.c", exec_bin),
         (guest_dir / "hostgl" / "libegl_hostgl.c", egl_so),
         (guest_dir / "hostgl" / "libgles2_hostgl.c", hostgl_so),
     )
@@ -356,14 +360,17 @@ def cmd_input(args: argparse.Namespace, paths: SimPaths) -> int:
     raise ValueError(f"Unsupported input action: {args.action}")
 
 
+def _resolve_exec_sock(paths: SimPaths, name: str, explicit: Optional[str]) -> str:
+    if explicit:
+        return explicit
+    meta = _session_meta(paths, name)
+    if meta.get("exec_sock") and Path(meta["exec_sock"]).exists():
+        return str(meta["exec_sock"])
+    return str(_control_dir(paths, name) / "exec.sock")
+
+
 def cmd_exec(args: argparse.Namespace, paths: SimPaths) -> int:
-    meta = _session_meta(paths, args.name)
-    if args.socket:
-        sock = args.socket
-    elif meta.get("exec_sock") and Path(meta["exec_sock"]).exists():
-        sock = str(meta["exec_sock"])
-    else:
-        sock = str(_control_dir(paths, args.name) / "exec.sock")
+    sock = _resolve_exec_sock(paths, args.name, args.socket)
     client = ExecAgentClient(sock)
     command = " ".join(args.cmd)
     res = client.exec(command, timeout=args.timeout)
@@ -375,7 +382,7 @@ def cmd_exec(args: argparse.Namespace, paths: SimPaths) -> int:
 
 
 def cmd_push(args: argparse.Namespace, paths: SimPaths) -> int:
-    sock = args.socket or str(_control_dir(paths, args.name) / "exec.sock")
+    sock = _resolve_exec_sock(paths, args.name, args.socket)
     client = ExecAgentClient(sock)
     src = Path(args.src).resolve()
     if src.is_dir():
@@ -394,7 +401,7 @@ def cmd_push(args: argparse.Namespace, paths: SimPaths) -> int:
 
 
 def cmd_pull(args: argparse.Namespace, paths: SimPaths) -> int:
-    sock = args.socket or str(_control_dir(paths, args.name) / "exec.sock")
+    sock = _resolve_exec_sock(paths, args.name, args.socket)
     client = ExecAgentClient(sock)
     data = client.read_bytes(args.src)
     dst = Path(args.dst).resolve()

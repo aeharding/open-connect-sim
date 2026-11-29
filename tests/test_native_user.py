@@ -166,10 +166,34 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             mounts_txt = (runner.guest_tmp / ".cmu-mounts").read_text()
             self.assertIn("/dev/sda1 /tmp/mnt/sda1 vfat rw", mounts_txt)
             self.assertTrue((runner.guest_tmp / "sys/class/block/sda1").is_dir())
+            # Remounted ro state on sda1 must be preserved when another slot changes
+            (runner.guest_tmp / ".cmu-mounts").write_text(
+                mounts_txt.replace("vfat rw,", "vfat ro,")
+            )
+            runner.usb.insert(None, slot="sdb1", preset="empty")
+            mounts_txt_both = (runner.guest_tmp / ".cmu-mounts").read_text()
+            self.assertIn("/dev/sda1 /tmp/mnt/sda1 vfat ro,", mounts_txt_both)
+            self.assertIn("/dev/sdb1 /tmp/mnt/sdb1 vfat rw,", mounts_txt_both)
+            runner.usb.eject("sdb1")
             runner.usb.eject("sda1")
             mounts_txt2 = (runner.guest_tmp / ".cmu-mounts").read_text()
             self.assertNotIn("/tmp/mnt/sda1", mounts_txt2)
             self.assertFalse((runner.guest_tmp / "sys/class/block/sda1").exists())
+
+    def test_cli_resolve_exec_sock_prefers_native_session_meta(self) -> None:
+        import json
+        from cmu_sim.cli import _resolve_exec_sock
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SimPaths(Path(td) / "state")
+            run_dir = paths.runs_dir / "nat1"
+            run_dir.mkdir(parents=True)
+            sock_p = run_dir / "guest_tmp" / "cmu-exec.sock"
+            sock_p.parent.mkdir(parents=True)
+            sock_p.write_text("")
+            (run_dir / "session.json").write_text(json.dumps({"exec_sock": str(sock_p)}))
+            self.assertEqual(_resolve_exec_sock(paths, "nat1", None), str(sock_p))
+            self.assertEqual(_resolve_exec_sock(paths, "nat1", "/custom.sock"), "/custom.sock")
 
     def test_patch_dbus_conf_strips_user_and_tcp_listen(self) -> None:
         raw = (

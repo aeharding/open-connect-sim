@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,8 +110,8 @@ static int write_all(int fd, const void *buf, size_t len) {
     return 0;
 }
 
-static void reply_str(int fd, const char *s) {
-    write_all(fd, s, strlen(s));
+static int reply_str(int fd, const char *s) {
+    return write_all(fd, s, strlen(s));
 }
 
 static int mkdir_p(const char *path) {
@@ -445,6 +446,7 @@ static void serve_stream(int sfd, int is_socket, char *line, uint8_t *dec_buf, s
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     const char *dev = (argc > 1) ? argv[1] : "/dev/ttymxc3";
     const size_t line_cap = 65536;
     char *line = (char *)malloc(line_cap);

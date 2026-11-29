@@ -139,6 +139,59 @@ class GuestCHelperTests(unittest.TestCase):
                 os.close(master_fd)
                 os.close(slave_fd)
 
+    def test_exec_agent_unix_socket_survives_sigpipe(self) -> None:
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not available")
+        import socket as sock_mod
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            agent_bin = td / "cmu-exec-agent"
+            subprocess.check_call([
+                "gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+                str(GUEST_DIR / "cmu-exec-agent.c"),
+                "-o", str(agent_bin),
+            ])
+            sock_path = td / "exec.sock"
+            proc = subprocess.Popen(
+                [str(agent_bin), f"unix:{sock_path}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(sock_path.exists())
+
+                # Connect, trigger a large reply, and immediately close before reading (forces SIGPIPE).
+                s1 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                s1.connect(str(sock_path))
+                cmd_b64 = base64.b64encode(b"head -c 65536 /dev/zero | tr '\\0' 'A'").decode("ascii")
+                s1.sendall(f"exec {cmd_b64}\n".encode("ascii"))
+                s1.close()
+                time.sleep(0.25)
+                self.assertIsNone(proc.poll(), "cmu-exec-agent died on SIGPIPE")
+
+                # Subsequent client must still succeed cleanly.
+                s2 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                s2.settimeout(5.0)
+                s2.connect(str(sock_path))
+                s2.sendall(b"ping\n")
+                resp = s2.recv(64)
+                s2.close()
+                self.assertEqual(resp, b"PONG\n")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

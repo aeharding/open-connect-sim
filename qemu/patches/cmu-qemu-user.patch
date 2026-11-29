@@ -1,6 +1,6 @@
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -8538,6 +8538,432 @@
+@@ -8538,6 +8538,503 @@
  }
  #endif
  
@@ -86,13 +86,29 @@
 +    return -2;
 +}
 +
++static int cmu_maybe_sysfs_open_flags(int dirfd, const char *fname, int flags)
++{
++    const char *fake_mounts = getenv("CMU_FAKE_MOUNTS");
++    if (!fake_mounts || !fake_mounts[0] || (flags & O_ACCMODE) == O_RDONLY || (flags & O_APPEND)) {
++        return flags;
++    }
++    char full[PATH_MAX];
++    if (cmu_resolve_fd_path(dirfd, fname, full, sizeof(full)) != 0) {
++        return flags;
++    }
++    if (strcmp(full, "/sys/devices/virtual/block/ffx01/queue/read_ahead_kb") == 0) {
++        return flags | O_TRUNC;
++    }
++    return flags;
++}
++
 +static void cmu_track_nvram_fd(int fd, int dirfd, const char *fname)
 +{
 +    const char *nv = getenv("CMU_FAKE_NVRAM");
 +    if (!nv || nv[0] != '/' || fd < 0 || fd >= (int)sizeof(g_cmu_nvram_fds)) {
 +        return;
 +    }
-+    g_cmu_nvram_fds[fd] = 0;
++    __atomic_store_n(&g_cmu_nvram_fds[fd], 0, __ATOMIC_RELAXED);
 +    char full[PATH_MAX];
 +    if (cmu_resolve_fd_path(dirfd, fname, full, sizeof(full)) != 0) {
 +        return;
@@ -103,21 +119,22 @@
 +    }
 +    if (strncmp(full, nv, nvl) == 0 && full[nvl] == '/') {
 +        if (strcmp(full + nvl + 1, "add") == 0) {
-+            g_cmu_nvram_fds[fd] = 1;
-+            g_cmu_nvram_active = 1;
++            __atomic_store_n(&g_cmu_nvram_fds[fd], 1, __ATOMIC_RELAXED);
++            __atomic_store_n(&g_cmu_nvram_active, 1, __ATOMIC_RELAXED);
 +        } else if (strcmp(full + nvl + 1, "remove") == 0) {
-+            g_cmu_nvram_fds[fd] = 2;
-+            g_cmu_nvram_active = 1;
++            __atomic_store_n(&g_cmu_nvram_fds[fd], 2, __ATOMIC_RELAXED);
++            __atomic_store_n(&g_cmu_nvram_active, 1, __ATOMIC_RELAXED);
 +        }
 +    }
 +}
 +
 +static void cmu_handle_nvram_write(int fd, const char *buf, size_t len)
 +{
-+    if (!g_cmu_nvram_active || fd < 0 || fd >= (int)sizeof(g_cmu_nvram_fds)) {
++    if (!__atomic_load_n(&g_cmu_nvram_active, __ATOMIC_RELAXED) ||
++        fd < 0 || fd >= (int)sizeof(g_cmu_nvram_fds)) {
 +        return;
 +    }
-+    unsigned char kind = g_cmu_nvram_fds[fd];
++    unsigned char kind = __atomic_load_n(&g_cmu_nvram_fds[fd], __ATOMIC_RELAXED);
 +    if (!kind || len == 0 || len >= 256) {
 +        return;
 +    }
@@ -168,13 +185,18 @@
 +    }
 +}
 +
-+static ssize_t cmu_maybe_readlink_proc_exe(const char *pathname, char *buf, size_t bufsiz)
++static ssize_t cmu_maybe_readlink_proc_exe(int dirfd, const char *pathname, char *buf, size_t bufsiz)
 +{
 +    const char *self_exec = getenv("CMU_QEMU_SELF_EXEC");
-+    if (!self_exec || self_exec[0] != '/' || !pathname || strncmp(pathname, "/proc/", 6) != 0) {
++    if (!self_exec || self_exec[0] != '/' || !pathname) {
 +        return -2;
 +    }
-+    const char *q = pathname + 6;
++    char full[PATH_MAX];
++    if (cmu_resolve_fd_path(dirfd, pathname, full, sizeof(full)) != 0 ||
++        strncmp(full, "/proc/", 6) != 0) {
++        return -2;
++    }
++    const char *q = full + 6;
 +    if (*q < '1' || *q > '9') {
 +        return -2;
 +    }
@@ -186,7 +208,7 @@
 +        return -2;
 +    }
 +    char actual[PATH_MAX];
-+    ssize_t ar = readlink(pathname, actual, sizeof(actual) - 1);
++    ssize_t ar = readlink(full, actual, sizeof(actual) - 1);
 +    if (ar <= 0) {
 +        return -2;
 +    }
@@ -231,7 +253,9 @@
 +        return -2;
 +    }
 +    ssize_t out_n = (ssize_t)MIN(strlen(guest_exe), bufsiz);
-+    memcpy(buf, guest_exe, (size_t)out_n);
++    if (out_n > 0) {
++        memcpy(buf, guest_exe, (size_t)out_n);
++    }
 +    return out_n;
 +}
 +
@@ -241,21 +265,47 @@
 +    if (!fake_mounts || fake_mounts[0] != '/' || !target || !(flags & MS_REMOUNT)) {
 +        return -2;
 +    }
++    char canon[PATH_MAX];
++    if (strncmp(target, "/mnt/sd", 7) == 0) {
++        int cn = snprintf(canon, sizeof(canon), "/tmp%s", target);
++        if (cn <= 0 || (size_t)cn >= sizeof(canon)) {
++            return -2;
++        }
++        target = canon;
++    }
 +    int is_root = (strcmp(target, "/") == 0);
 +    int is_usb = (strncmp(target, "/tmp/mnt/sd", 11) == 0);
 +    if (!is_root && !is_usb) {
 +        return -2;
 +    }
 +    int want_rw = ((flags & MS_RDONLY) == 0);
++    char lock_path[PATH_MAX];
++    int lfd = -1;
++    if (snprintf(lock_path, sizeof(lock_path), "%s.lock", fake_mounts) < (int)sizeof(lock_path)) {
++        lfd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++        if (lfd >= 0) {
++            (void)flock(lfd, LOCK_EX);
++        }
++    }
 +    int fd = open(fake_mounts, O_RDONLY | O_CLOEXEC);
 +    if (fd < 0) {
++        if (lfd >= 0) {
++            (void)flock(lfd, LOCK_UN);
++            close(lfd);
++        }
 +        errno = EACCES;
 +        return -1;
 +    }
 +    char buf[16384];
 +    ssize_t n = read(fd, buf, sizeof(buf) - 1);
++    int read_err = errno;
 +    close(fd);
 +    if (n < 0) {
++        if (lfd >= 0) {
++            (void)flock(lfd, LOCK_UN);
++            close(lfd);
++        }
++        errno = read_err;
 +        return -1;
 +    }
 +    buf[n] = '\0';
@@ -273,7 +323,12 @@
 +            *p++ = '\0';
 +        }
 +        char lcopy[1024];
-+        snprintf(lcopy, sizeof(lcopy), "%s", line);
++        size_t ll = strlen(line);
++        if (ll >= sizeof(lcopy)) {
++            ll = sizeof(lcopy) - 1;
++        }
++        memcpy(lcopy, line, ll);
++        lcopy[ll] = '\0';
 +        char *f[6];
 +        int nf = 0;
 +        char *lp = lcopy;
@@ -344,15 +399,31 @@
 +    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", fake_mounts, (int)getpid());
 +    int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 +    if (wfd < 0) {
++        int err = errno;
++        if (lfd >= 0) {
++            (void)flock(lfd, LOCK_UN);
++            close(lfd);
++        }
++        errno = err;
 +        return -1;
 +    }
 +    ssize_t wn = write(wfd, out, used);
++    int werr = errno;
 +    close(wfd);
++    int rc = 0;
 +    if (wn != (ssize_t)used || rename(tmp, fake_mounts) != 0) {
++        werr = (wn != (ssize_t)used) ? werr : errno;
 +        unlink(tmp);
-+        return -1;
++        rc = -1;
 +    }
-+    return 0;
++    if (lfd >= 0) {
++        (void)flock(lfd, LOCK_UN);
++        close(lfd);
++    }
++    if (rc < 0) {
++        errno = werr;
++    }
++    return rc;
 +}
 +
 +static char **cmu_preserve_envp(char **envp, int envc, char ***extra_out, int *extra_n_out)
@@ -433,7 +504,7 @@
  static int maybe_do_fake_open(CPUArchState *cpu_env, int dirfd,
                                const char *fname, int flags, mode_t mode,
                                int openat2_resolve, bool safe)
-@@ -8635,16 +9061,24 @@
+@@ -8635,16 +9132,25 @@
  int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
                      int flags, mode_t mode, bool safe)
  {
@@ -446,6 +517,7 @@
      if (fd > -2) {
          return fd;
      }
++    flags = cmu_maybe_sysfs_open_flags(dirfd, pathname, flags);
  
      if (safe) {
 -        return safe_openat(dirfd, path(pathname), flags, mode);
@@ -461,12 +533,12 @@
  }
  
  
-@@ -8714,7 +9148,12 @@
+@@ -8714,7 +9220,12 @@
          /* We cannot NUL terminate the string. */
          memcpy(buf, exec_path, ret);
      } else {
 -        ret = readlink(path(pathname), buf, bufsiz);
-+        ssize_t cr = cmu_maybe_readlink_proc_exe(pathname, buf, bufsiz);
++        ssize_t cr = cmu_maybe_readlink_proc_exe(AT_FDCWD, pathname, buf, bufsiz);
 +        if (cr != -2) {
 +            ret = cr;
 +        } else {
@@ -475,7 +547,7 @@
      }
  
      return ret;
-@@ -8805,9 +9244,96 @@
+@@ -8805,9 +9316,96 @@
      if (is_proc_myself(p, "exe")) {
          exe = exec_path;
      }
@@ -572,7 +644,7 @@
      ret = get_errno(ret);
  
      unlock_user(p, pathname, 0);
-@@ -9536,6 +10062,9 @@
+@@ -9536,6 +10134,9 @@
              g_free(copy);
          } else {
              ret = get_errno(safe_write(arg1, p, arg3));
@@ -582,17 +654,18 @@
          }
          unlock_user(p, arg2, 0);
          return ret;
-@@ -9604,6 +10133,9 @@
+@@ -9604,6 +10205,10 @@
          return get_errno(pidfd_getfd(arg1, arg2, arg3));
  #endif
      case TARGET_NR_close:
-+        if (g_cmu_nvram_active && arg1 >= 0 && arg1 < (abi_long)sizeof(g_cmu_nvram_fds)) {
-+            g_cmu_nvram_fds[arg1] = 0;
++        if (__atomic_load_n(&g_cmu_nvram_active, __ATOMIC_RELAXED) &&
++            arg1 >= 0 && arg1 < (abi_long)sizeof(g_cmu_nvram_fds)) {
++            __atomic_store_n(&g_cmu_nvram_fds[arg1], 0, __ATOMIC_RELAXED);
 +        }
          fd_trans_unregister(arg1);
          return get_errno(close(arg1));
  #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
-@@ -9817,12 +10349,17 @@
+@@ -9817,12 +10422,17 @@
               * do that since it's not guaranteed to be a NULL-terminated
               * string.
               */
@@ -614,12 +687,12 @@
  
              if (arg1) {
                  unlock_user(p, arg1, 0);
-@@ -10818,7 +11355,12 @@
+@@ -10818,7 +11428,12 @@
                  /* We cannot NUL terminate the string. */
                  memcpy(p2, exec_path, ret);
              } else {
 -                ret = get_errno(readlinkat(arg1, path(p), p2, arg4));
-+                ssize_t cr = cmu_maybe_readlink_proc_exe((const char *)p, p2, arg4);
++                ssize_t cr = cmu_maybe_readlink_proc_exe((int)arg1, (const char *)p, p2, arg4);
 +                if (cr != -2) {
 +                    ret = cr;
 +                } else {
@@ -628,7 +701,7 @@
              }
              unlock_user(p2, arg3, ret);
              unlock_user(p, arg2, 0);
-@@ -10834,6 +11376,9 @@
+@@ -10834,6 +11449,9 @@
          return ret;
  #endif
      case TARGET_NR_reboot:
