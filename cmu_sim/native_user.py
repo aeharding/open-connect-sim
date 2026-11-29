@@ -622,6 +622,7 @@ class NativeSession:
         gui_apps_ready = False
         quicktranlogo_stopped = False
         quicktranlogo_fallback_started = False
+        info_logs_seen = False
         client = NativeControlClient(self.ctrl_sock, timeout=5.0)
 
         def on_disclaimer() -> None:
@@ -639,9 +640,16 @@ class NativeSession:
             # When Info-level syslog is suppressed (e.g. Open Connect base=1 startup
             # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced.
             # Require BOTH syssettingsApp's Warn "Update clock time:" AND SM's Warn
-            # quicktranlogo stop in either order before marking Home Screen ready.
+            # quicktranlogo stop in either order before marking Home Screen ready,
+            # and never fire on auto_agree=True or Info-logging boots.
             time.sleep(delay_sec)
-            if self._stop_ev.is_set() or self._boot_gen != boot_gen or self._home_ev.is_set():
+            if (
+                self._stop_ev.is_set()
+                or self._boot_gen != boot_gen
+                or self._home_ev.is_set()
+                or self.cfg.auto_agree
+                or info_logs_seen
+            ):
                 return
             dt_now = time.monotonic() - self._t0
             if self.home_sec is None:
@@ -651,12 +659,19 @@ class NativeSession:
 
         def maybe_arm_fallback(delay_sec: float) -> None:
             nonlocal quicktranlogo_fallback_started
-            if gui_apps_ready and quicktranlogo_stopped and not quicktranlogo_fallback_started and not self._home_ev.is_set():
+            if (
+                not self.cfg.auto_agree
+                and not info_logs_seen
+                and gui_apps_ready
+                and quicktranlogo_stopped
+                and not quicktranlogo_fallback_started
+                and not self._home_ev.is_set()
+            ):
                 quicktranlogo_fallback_started = True
                 threading.Thread(target=on_quicktranlogo_home_fallback, args=(delay_sec,), daemon=True).start()
 
         def loop() -> None:
-            nonlocal tapped, gui_apps_ready, quicktranlogo_stopped
+            nonlocal tapped, gui_apps_ready, quicktranlogo_stopped, info_logs_seen
             while not self._stop_ev.is_set() and self._boot_gen == boot_gen:
                 try:
                     raw = s.recv(4096)
@@ -673,11 +688,13 @@ class NativeSession:
                     if self.cfg.verbose:
                         print(f"[+{dt:.2f}s] [syslog] {line}", flush=True)
                 if "SYSTEM_NormalState" in line and "StateEnter" in line:
+                    info_logs_seen = True
                     print(f"[+{dt:.2f}s] SYSTEM_NormalState reached", flush=True)
                 elif "Update clock time:" in line:
                     gui_apps_ready = True
                     maybe_arm_fallback(3.5)
                 elif "template transition complete for Dialog3Tmplt1" in line:
+                    info_logs_seen = True
                     gui_apps_ready = True
                     if self.disclaimer_sec is None:
                         self.disclaimer_sec = dt
@@ -686,6 +703,7 @@ class NativeSession:
                         tapped = True
                         threading.Thread(target=on_disclaimer, daemon=True).start()
                 elif "template transition complete for MainMenuTmplt1" in line:
+                    info_logs_seen = True
                     gui_apps_ready = True
                     if self.home_sec is None:
                         self.home_sec = dt
