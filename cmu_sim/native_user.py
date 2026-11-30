@@ -678,11 +678,11 @@ class NativeSession:
             # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced.
             # Require BOTH syssettingsApp's Warn "Update clock time:" AND SM's Warn
             # quicktranlogo stop in either order, plus cmu-tranlogo-stub.sh and
-            # cmu-audio-stub.sh completion (bounded 20s), before marking Home Screen
+            # cmu-audio-stub.sh completion (bounded 35s), before marking Home Screen
             # ready, and never fire on auto_agree=True or Info-logging boots.
             tranlogo_done = self.guest_tmp / ".cmu-tranlogo-done"
             audio_ready = self.guest_tmp / "dbus" / "com.xsembedded.service.AudioManagement"
-            wait_deadline = time.monotonic() + 20.0
+            wait_deadline = time.monotonic() + 35.0
             while time.monotonic() < wait_deadline and not (
                 tranlogo_done.is_file() and audio_ready.is_file()
             ):
