@@ -171,6 +171,7 @@ while [ $i -lt 150 ] && [ ! -f /tmp/.cmu-tranlogo-done ]; do
     i=$((i + 1))
 done
 /bin/busybox sleep 1
+echo "CMU_SIM_BOOT stage=audio_ready"
 : > /tmp/dbus/com.xsembedded.service.AudioManagement
 exec /bin/busybox sleep 999999
 """
@@ -180,16 +181,11 @@ TRANLOGO_STUB_TEMPLATE = """#!/bin/sh
 /bin/busybox rm -f /tmp/.cmu-tranlogo-done
 trap ': > /tmp/.cmu-tranlogo-done; exit 0' TERM INT
 : > /var/run/tranlogo_ready_flag
-# Wait for Service Manager to observe and unlink ready_flag (marking tranlogo
-# STARTED and delivering TranLogo_Start_cb to jciMMUI), then hold briefly so
-# jciMMUI settles in IntroAnimation before receiving TranLogo_Stop_cb on exit.
-i=0
-while [ $i -lt 25 ] && [ -e /var/run/tranlogo_ready_flag ]; do
-    /bin/busybox usleep 200000
-    i=$((i + 1))
-done
-/bin/busybox sleep 1
+# Hold briefly so Service Manager observes ready_flag (marking tranlogo STARTED
+# and delivering TranLogo_Start_cb to jciMMUI) before exit triggers TranLogo_Stop_cb.
+/bin/busybox sleep 2
 : > /tmp/.cmu-tranlogo-done
+echo "CMU_SIM_BOOT stage=tranlogo_done"
 exit 0
 """
 
@@ -223,6 +219,30 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
             "args": f"120 /tmp/opera_ready_flag {int(opera_settle_sec)}",
         },
     )
+
+    # Downstream dependent of audio_manager: /jci/sm/sm's SM_StartNeededChildren
+    # only clears ready_for_running for un-forked (pid == -1) autorun services.
+    # Because lean sm.conf prunes stock audio_manager dependents (jciUSBM, etc.),
+    # audio_manager became a leaf node whose ready_flag no longer blocked
+    # SM_SERVER_CMD_RUNNING / SYSTEM_NormalState. Keeping one autorun child on
+    # audio_manager ensures SM waits for audio_manager's ready_flag (and thus
+    # tranlogo completion) before entering SM_STATE_RUNNING / SYSTEM_NormalState.
+    ns_gate = ET.SubElement(
+        svcs_el,
+        "service",
+        {
+            "type": "process",
+            "name": "normal_state_gate",
+            "path": "/bin/true",
+            "autorun": "yes",
+            "reset_board": "no",
+            "retry_count": "0",
+            "exit_allowed": "yes",
+            "started_after_exit_allowed": "yes",
+            "args": "",
+        },
+    )
+    ET.SubElement(ns_gate, "dependency", {"type": "service", "value": "audio_manager"})
 
     svc_map: dict[str, tuple[ET.Element, list[str]]] = {}
     for s in svcs_el.findall("service"):
@@ -261,7 +281,16 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
             [d.attrib["value"] for d in mmui_el.findall("dependency") if d.attrib.get("type") == "service"],
         )
 
-    keep = {"dbus_hmi", "dbus_service", "lvds_service", "vim_app", "tranlogo", "opera_ready_gate", "audio_manager"}
+    keep = {
+        "dbus_hmi",
+        "dbus_service",
+        "lvds_service",
+        "vim_app",
+        "tranlogo",
+        "opera_ready_gate",
+        "audio_manager",
+        "normal_state_gate",
+    }
     stack = ["Opera", "jciMMUI", "system_mazda_my14", "jciNativegui", "jciAppsdk", "jciDbapi", "jciBLMTIME"]
     for oc_name in ("open_connect_settings", "open_connect_nng"):
         if oc_name in svc_map:

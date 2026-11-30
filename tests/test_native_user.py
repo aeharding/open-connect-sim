@@ -110,7 +110,16 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertIn('name="jciNativegui"', xml_out)
         self.assertIn('autorun="no"', xml_out)
         self.assertIn('name="opera_ready_gate"', xml_out)
+        self.assertIn('name="normal_state_gate"', xml_out)
         svcs = {el.attrib["name"]: el.attrib for el in ET.fromstring(xml_out).findall(".//service")}
+        self.assertEqual(svcs["normal_state_gate"].get("autorun"), "yes")
+        ns_deps = [
+            d.attrib["value"]
+            for el in ET.fromstring(xml_out).findall(".//service")
+            if el.attrib.get("name") == "normal_state_gate"
+            for d in el.findall("dependency")
+        ]
+        self.assertEqual(ns_deps, ["audio_manager"])
         self.assertEqual(svcs["Opera"].get("retry_count"), "5")
         self.assertEqual(svcs["jciMMUI"].get("retry_count"), "20")
         self.assertEqual(svcs["system_mazda_my14"].get("retry_count"), "10")
@@ -425,10 +434,10 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         r_sh = subprocess.run(["sh", "-n"], input=TRANLOGO_STUB_TEMPLATE, text=True, capture_output=True)
         self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
         self.assertIn("/var/run/tranlogo_ready_flag", TRANLOGO_STUB_TEMPLATE)
-        self.assertIn("/bin/busybox usleep 200000", TRANLOGO_STUB_TEMPLATE)
-        self.assertIn("/bin/busybox sleep 1", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("/bin/busybox sleep 2", TRANLOGO_STUB_TEMPLATE)
         self.assertIn("trap ': > /tmp/.cmu-tranlogo-done; exit 0' TERM INT", TRANLOGO_STUB_TEMPLATE)
         self.assertIn("/tmp/.cmu-tranlogo-done", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("CMU_SIM_BOOT stage=tranlogo_done", TRANLOGO_STUB_TEMPLATE)
         self.assertIn("exit 0", TRANLOGO_STUB_TEMPLATE)
 
     def test_on_disclaimer_retries_while_on_dialog3_and_stops_on_homescreen(self) -> None:
