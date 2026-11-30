@@ -239,13 +239,16 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 time.sleep(2.1)
                 self.assertFalse(runner._home_ev.is_set())
 
-                # Once Update clock time arrives on Warn-only boot, fallback waits for
-                # cmu-tranlogo-stub.sh to finish (.cmu-tranlogo-done) + settle delay.
+                # Once Update clock time arrives on Warn-only boot, fallback must remain
+                # blocked past delay_sec (3.5s) until BOTH .cmu-tranlogo-done and
+                # AudioManagement exist, proving the readiness gate directly.
                 sock.sendto(b"<12>GUI_SYSSETTINGS: Update clock time: 0 : 19", str(runner.log_sock))
-                time.sleep(1.5)
+                time.sleep(3.8)
                 self.assertFalse(runner._home_ev.is_set())
 
                 (runner.guest_tmp / ".cmu-tranlogo-done").write_text("")
+                (runner.guest_tmp / "dbus").mkdir(parents=True, exist_ok=True)
+                (runner.guest_tmp / "dbus" / "com.xsembedded.service.AudioManagement").write_text("")
                 self.assertTrue(runner._home_ev.wait(timeout=5.5))
                 sock.close()
             finally:
@@ -313,11 +316,16 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 self.assertIn("last_tmplt=NoCtrl", diag)
                 self.assertIn("info_logs=1", diag)
                 self.assertIn("tranlogo_done=0", diag)
+                self.assertIn("audio_ready=0", diag)
                 self.assertIn("auto_agree=1", diag)
                 self.assertIn("ws_error=1", diag)
                 self.assertIn("sm_restarts=1", diag)
                 (runner.guest_tmp / ".cmu-tranlogo-done").write_text("")
-                self.assertIn("tranlogo_done=1", runner._format_boot_timeout_diag())
+                (runner.guest_tmp / "dbus").mkdir(parents=True, exist_ok=True)
+                (runner.guest_tmp / "dbus" / "com.xsembedded.service.AudioManagement").write_text("")
+                diag2 = runner._format_boot_timeout_diag()
+                self.assertIn("tranlogo_done=1", diag2)
+                self.assertIn("audio_ready=1", diag2)
             finally:
                 runner.stop()
 
@@ -388,7 +396,8 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertIn("0A8C", AUDIO_STUB_TEMPLATE)
         self.assertIn("0AF0", AUDIO_STUB_TEMPLATE)
         self.assertIn("0ACE", AUDIO_STUB_TEMPLATE)
-        self.assertIn("/bin/busybox sleep 2", AUDIO_STUB_TEMPLATE)
+        self.assertIn("/tmp/.cmu-tranlogo-done", AUDIO_STUB_TEMPLATE)
+        self.assertIn("/bin/busybox sleep 1", AUDIO_STUB_TEMPLATE)
         self.assertNotIn("usleep 1000000", AUDIO_STUB_TEMPLATE)
 
         # Verify the embedded awk predicate on synthetic /proc/net/tcp tables
@@ -417,9 +426,47 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
         self.assertIn("/var/run/tranlogo_ready_flag", TRANLOGO_STUB_TEMPLATE)
         self.assertIn("/bin/busybox usleep 200000", TRANLOGO_STUB_TEMPLATE)
-        self.assertIn("/bin/busybox sleep 2", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("/bin/busybox sleep 1", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("trap ': > /tmp/.cmu-tranlogo-done; exit 0' TERM INT", TRANLOGO_STUB_TEMPLATE)
         self.assertIn("/tmp/.cmu-tranlogo-done", TRANLOGO_STUB_TEMPLATE)
         self.assertIn("exit 0", TRANLOGO_STUB_TEMPLATE)
+
+    def test_on_disclaimer_retries_while_on_dialog3_and_stops_on_homescreen(self) -> None:
+        import socket
+        import time
+        from unittest.mock import patch
+        from cmu_sim.native_user import NativeConfig, NativeControlClient, NativeSession
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SimPaths(Path(td) / "state")
+            runner = NativeSession(paths, NativeConfig(auto_agree=True))
+            runner.guest_tmp.mkdir(parents=True, exist_ok=True)
+            runner._t0 = time.monotonic()
+            runner._boot_gen = 1
+            taps: list[tuple[int, int]] = []
+
+            def fake_tap(_self, x: int, y: int) -> str:
+                taps.append((x, y))
+                return "ok"
+
+            with patch.object(NativeControlClient, "tap", fake_tap):
+                runner._start_syslog_listener()
+                try:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                    sock.sendto(b"<14>GUI: template transition complete for Dialog3Tmplt1", str(runner.log_sock))
+                    # First tap at +0.5s, second retry at +4.5s
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline and len(taps) < 2:
+                        time.sleep(0.1)
+                    self.assertEqual(len(taps), 2)
+                    # Transition to MainMenuTmplt1 must stop further retries
+                    sock.sendto(b"<14>GUI: template transition complete for MainMenuTmplt1", str(runner.log_sock))
+                    self.assertTrue(runner._home_ev.wait(timeout=2.0))
+                    time.sleep(4.3)
+                    self.assertEqual(len(taps), 2)
+                    sock.close()
+                finally:
+                    runner.stop()
 
     def test_patch_dbus_conf_strips_user_and_tcp_listen(self) -> None:
         raw = (

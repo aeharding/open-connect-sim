@@ -143,8 +143,7 @@ AUDIO_STUB_TEMPLATE = """#!/bin/sh
 /bin/busybox mkdir -p /tmp/dbus
 # Wait until jciMMUI (:2700=0x0A8C) is listening with an established Opera
 # WebSocket and jciAppsdk (:2800=0x0AF0) + jciDbapi (:2766=0x0ACE) are
-# listening, then settle briefly so jciMMUI finishes subscribing to
-# system_mazda_my14 before SYSTEM_NormalState is broadcast (bounded 10s).
+# listening (bounded 10s).
 i=0
 while [ $i -lt 50 ]; do
     if /bin/busybox awk '
@@ -161,7 +160,17 @@ while [ $i -lt 50 ]; do
     /bin/busybox usleep 200000
     i=$((i + 1))
 done
-/bin/busybox sleep 2
+# Gate SYSTEM_NormalState (ShowDisclaimer) until Opera has sent
+# Global.GetStartupSettings -> jciMMUI has started & finished tranlogo
+# (StartIntroAnimation -> FinishIntroAnimation). Otherwise SYSTEM_NormalState
+# fires ShowDisclaimer before StartIntroAnimation, which then overwrites
+# Disclaimer and strands Opera permanently on IntroAnimation (NoCtrlTmplt1).
+i=0
+while [ $i -lt 150 ] && [ ! -f /tmp/.cmu-tranlogo-done ]; do
+    /bin/busybox usleep 200000
+    i=$((i + 1))
+done
+/bin/busybox sleep 1
 : > /tmp/dbus/com.xsembedded.service.AudioManagement
 exec /bin/busybox sleep 999999
 """
@@ -169,6 +178,7 @@ exec /bin/busybox sleep 999999
 TRANLOGO_STUB_TEMPLATE = """#!/bin/sh
 /bin/busybox mkdir -p /var/run
 /bin/busybox rm -f /tmp/.cmu-tranlogo-done
+trap ': > /tmp/.cmu-tranlogo-done; exit 0' TERM INT
 : > /var/run/tranlogo_ready_flag
 # Wait for Service Manager to observe and unlink ready_flag (marking tranlogo
 # STARTED and delivering TranLogo_Start_cb to jciMMUI), then hold briefly so
@@ -178,7 +188,7 @@ while [ $i -lt 25 ] && [ -e /var/run/tranlogo_ready_flag ]; do
     /bin/busybox usleep 200000
     i=$((i + 1))
 done
-/bin/busybox sleep 2
+/bin/busybox sleep 1
 : > /tmp/.cmu-tranlogo-done
 exit 0
 """
