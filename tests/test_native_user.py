@@ -305,6 +305,64 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
             finally:
                 runner.stop()
 
+    def test_prepare_runtime_initial_acc_seeding_and_validation(self) -> None:
+        from cmu_sim.native_user import NativeConfig, NativeSession
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rootfs = root / "rootfs"
+            (rootfs / "jci/sm").mkdir(parents=True)
+            (rootfs / "etc/wayland").mkdir(parents=True)
+            (rootfs / "usr/bin").mkdir(parents=True)
+            (rootfs / "etc/ssh").mkdir(parents=True)
+            (rootfs / "jci/sm/sm.conf").write_text(SAMPLE_SM_XML)
+            (rootfs / "etc/wayland/compositor.conf").write_text("initial-visibility = hide\n")
+            paths = SimPaths(root / "state")
+            runner = NativeSession(paths, NativeConfig(writable_rootfs=True))
+
+            runner._prepare_runtime(rootfs, initial_acc=0)
+            acc_file = runner.guest_tmp / "sys/class/gpio/ACC_Sense/value"
+            self.assertEqual(acc_file.read_text().strip(), "0")
+
+            runner._prepare_runtime(rootfs, preserve_state=True, initial_acc=1)
+            self.assertEqual(acc_file.read_text().strip(), "1")
+
+            with self.assertRaises(ValueError):
+                runner._prepare_runtime(rootfs, preserve_state=True, initial_acc=2)
+            with self.assertRaises(ValueError):
+                runner._prepare_runtime(rootfs, preserve_state=True, initial_acc=True)  # type: ignore[arg-type]
+
+    def test_post_homescreen_dialog3_does_not_mark_disclaimer_or_auto_tap(self) -> None:
+        import socket
+        import time
+        from unittest.mock import patch
+        from cmu_sim.native_user import NativeConfig, NativeControlClient, NativeSession
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SimPaths(Path(td) / "state")
+            runner = NativeSession(paths, NativeConfig(auto_agree=True))
+            runner.guest_tmp.mkdir(parents=True, exist_ok=True)
+            runner._t0 = time.monotonic()
+            runner._boot_gen = 1
+            with patch.object(NativeControlClient, "tap") as mock_tap:
+                runner._start_syslog_listener()
+                try:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                    sock.sendto(b"<14>GUI: template transition complete for MainMenuTmplt1", str(runner.log_sock))
+                    self.assertTrue(runner._home_ev.wait(timeout=2.0))
+                    sock.sendto(b"<14>GUI: template transition complete for Dialog3Tmplt2", str(runner.log_sock))
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and runner._boot_diag.get("last_tmplt") != "Dialog3":
+                        time.sleep(0.05)
+                    time.sleep(0.7)
+                    sock.close()
+                    self.assertIsNone(runner.disclaimer_sec)
+                    self.assertFalse(runner._boot_diag.get("disclaimer"))
+                    self.assertEqual(runner._boot_diag.get("last_tmplt"), "Dialog3")
+                    mock_tap.assert_not_called()
+                finally:
+                    runner.stop()
+
     def test_audio_stub_template_syntax_and_tcp_readiness_awk(self) -> None:
         from cmu_sim.overlay import AUDIO_STUB_TEMPLATE
 

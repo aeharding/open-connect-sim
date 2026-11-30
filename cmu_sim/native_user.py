@@ -486,7 +486,16 @@ class NativeSession:
         os.replace(tmp_dst, dst)
         (self.guest_tmp / ".cmu-sm-cfg-ready").write_text("1\n")
 
-    def _prepare_runtime(self, rootfs_dir: Path, *, preserve_state: bool = False, keep_usb: bool = False) -> None:
+    def _prepare_runtime(
+        self,
+        rootfs_dir: Path,
+        *,
+        preserve_state: bool = False,
+        keep_usb: bool = False,
+        initial_acc: int = 1,
+    ) -> None:
+        if isinstance(initial_acc, bool) or initial_acc not in (0, 1):
+            raise ValueError(f"initial_acc must be 0 or 1, got {initial_acc!r}")
         self._rootfs_dir = rootfs_dir
         self.run_dir.mkdir(parents=True, exist_ok=True)
         saved_usb: dict[str, UsbSlotState] = {}
@@ -525,8 +534,9 @@ class NativeSession:
         (self.guest_tmp / "sys/class/gpio/gpiochip0/vim").write_text("0\n")
         (self.guest_tmp / "sys/class/gpio/gpiochip224/vim").write_text("0\n")
         wcp_val = "1" if self.cfg.board_wcp else "0"
+        acc_val = str(initial_acc)
         for g, val in (
-            ("ACC_Sense", "1"), ("CAN_Ignition_Status", "1"), ("Power Hold", "1"),
+            ("ACC_Sense", acc_val), ("CAN_Ignition_Status", "1"), ("Power Hold", "1"),
             ("MAP_Normal_Mode", "1"), ("MAP_Powerdown_Ready", "0"), ("Reset VIP", "1"),
             ("Reverse", "0"), ("Safe_Shutdown", "0"),
             ("DO_CAM_PWR_EN", "0"), ("DO_MAP_BOOT_FAIL", "0"), ("DO_MIC_PWR_EN", "0"), ("Emergency", "0"),
@@ -643,7 +653,7 @@ class NativeSession:
 
         def on_disclaimer() -> None:
             time.sleep(0.5)
-            if self._stop_ev.is_set() or self._boot_gen != boot_gen:
+            if self._stop_ev.is_set() or self._boot_gen != boot_gen or self._home_ev.is_set():
                 return
             try:
                 client.tap(400, 415)
@@ -723,15 +733,16 @@ class NativeSession:
                     gui_apps_ready = True
                     diag["info_logs"] = True
                     diag["gui_apps"] = True
-                    diag["disclaimer"] = True
                     diag["tmplt_count"] = int(diag["tmplt_count"]) + 1
                     diag["last_tmplt"] = "Dialog3"
-                    if self.disclaimer_sec is None:
-                        self.disclaimer_sec = dt
-                    print(f"[+{dt:.2f}s] Disclaimer screen ready", flush=True)
-                    if auto_agree and not tapped:
-                        tapped = True
-                        threading.Thread(target=on_disclaimer, daemon=True).start()
+                    if not self._home_ev.is_set():
+                        diag["disclaimer"] = True
+                        if self.disclaimer_sec is None:
+                            self.disclaimer_sec = dt
+                        print(f"[+{dt:.2f}s] Disclaimer screen ready", flush=True)
+                        if auto_agree and not tapped:
+                            tapped = True
+                            threading.Thread(target=on_disclaimer, daemon=True).start()
                 elif "template transition complete for MainMenuTmplt" in line:
                     info_logs_seen = True
                     gui_apps_ready = True
@@ -1067,6 +1078,7 @@ class NativeSession:
         home_timeout: float = 45.0,
         preserve_state: bool = False,
         keep_usb: bool = False,
+        initial_acc: int = 1,
     ) -> None:
         rootfs_dir, qemu_user, hostgl_bin = self._validate_prereqs()
         self._boot_gen += 1
@@ -1077,7 +1089,12 @@ class NativeSession:
         self.disclaimer_sec = None
         self.home_sec = None
         self._t0 = time.monotonic()
-        self._prepare_runtime(rootfs_dir, preserve_state=preserve_state, keep_usb=keep_usb)
+        self._prepare_runtime(
+            rootfs_dir,
+            preserve_state=preserve_state,
+            keep_usb=keep_usb,
+            initial_acc=initial_acc,
+        )
         self._start_syslog_listener()
         self._start_hostgl(hostgl_bin)
         if self.cfg.web_port:
@@ -1157,6 +1174,7 @@ class NativeSession:
         home_timeout: float = 45.0,
         keep_usb: bool = False,
         auto_agree: Optional[bool] = None,
+        initial_acc: int = 1,
     ) -> None:
         """Simulate a full CMU reboot, preserving writable rootfs, data_persist, and NVRAM."""
         old_auto = self.cfg.auto_agree
@@ -1169,6 +1187,7 @@ class NativeSession:
                 home_timeout=home_timeout,
                 preserve_state=True,
                 keep_usb=keep_usb,
+                initial_acc=initial_acc,
             )
         finally:
             self.cfg.auto_agree = old_auto

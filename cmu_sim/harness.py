@@ -299,12 +299,14 @@ class NativeHarness:
         ready_timeout: float = 90.0,
         keep_usb: bool = False,
         auto_agree: Optional[bool] = None,
+        initial_acc: int = 1,
     ) -> "NativeHarness":
         self.session.reboot(
             wait_home=True,
             home_timeout=ready_timeout,
             keep_usb=keep_usb,
             auto_agree=auto_agree,
+            initial_acc=initial_acc,
         )
         return self
 
