@@ -677,12 +677,15 @@ class NativeSession:
             # When Info-level syslog is suppressed (e.g. Open Connect base=1 startup
             # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced.
             # Require BOTH syssettingsApp's Warn "Update clock time:" AND SM's Warn
-            # quicktranlogo stop in either order, plus cmu-tranlogo-stub.sh completion
-            # (bounded 15s), before marking Home Screen ready, and never fire on
-            # auto_agree=True or Info-logging boots.
+            # quicktranlogo stop in either order, plus cmu-tranlogo-stub.sh and
+            # cmu-audio-stub.sh completion (bounded 20s), before marking Home Screen
+            # ready, and never fire on auto_agree=True or Info-logging boots.
             tranlogo_done = self.guest_tmp / ".cmu-tranlogo-done"
-            wait_deadline = time.monotonic() + 15.0
-            while time.monotonic() < wait_deadline and not tranlogo_done.is_file():
+            audio_ready = self.guest_tmp / "dbus" / "com.xsembedded.service.AudioManagement"
+            wait_deadline = time.monotonic() + 20.0
+            while time.monotonic() < wait_deadline and not (
+                tranlogo_done.is_file() and audio_ready.is_file()
+            ):
                 if (
                     self._stop_ev.is_set()
                     or self._boot_gen != boot_gen
@@ -1061,6 +1064,7 @@ class NativeSession:
             f"gui_apps={int(bool(d.get('gui_apps')))}",
             f"quicktranlogo={int(bool(d.get('quicktranlogo')))}",
             f"tranlogo_done={int((self.guest_tmp / '.cmu-tranlogo-done').is_file())}",
+            f"audio_ready={int((self.guest_tmp / 'dbus' / 'com.xsembedded.service.AudioManagement').is_file())}",
             f"auto_agree={int(bool(d.get('auto_agree')))}",
             f"ws_error={int(bool(d.get('ws_error')))}",
             f"sm_restarts={int(d.get('sm_restarts', 0))}",
