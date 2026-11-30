@@ -161,7 +161,7 @@ while [ $i -lt 50 ]; do
     /bin/busybox usleep 200000
     i=$((i + 1))
 done
-/bin/busybox usleep 1000000
+/bin/busybox sleep 2
 : > /tmp/dbus/com.xsembedded.service.AudioManagement
 exec /bin/busybox sleep 999999
 """

@@ -631,6 +631,7 @@ class NativeSession:
             "init_gui": False,
             "disclaimer": False,
             "tmplt_count": 0,
+            "last_tmplt": "none",
             "info_logs": False,
             "gui_apps": False,
             "quicktranlogo": False,
@@ -717,25 +718,27 @@ class NativeSession:
                     gui_apps_ready = True
                     diag["gui_apps"] = True
                     maybe_arm_fallback(3.5)
-                elif "template transition complete for Dialog3Tmplt1" in line:
+                elif "template transition complete for Dialog3Tmplt" in line:
                     info_logs_seen = True
                     gui_apps_ready = True
                     diag["info_logs"] = True
                     diag["gui_apps"] = True
                     diag["disclaimer"] = True
                     diag["tmplt_count"] = int(diag["tmplt_count"]) + 1
+                    diag["last_tmplt"] = "Dialog3"
                     if self.disclaimer_sec is None:
                         self.disclaimer_sec = dt
                     print(f"[+{dt:.2f}s] Disclaimer screen ready", flush=True)
                     if auto_agree and not tapped:
                         tapped = True
                         threading.Thread(target=on_disclaimer, daemon=True).start()
-                elif "template transition complete for MainMenuTmplt1" in line:
+                elif "template transition complete for MainMenuTmplt" in line:
                     info_logs_seen = True
                     gui_apps_ready = True
                     diag["info_logs"] = True
                     diag["gui_apps"] = True
                     diag["tmplt_count"] = int(diag["tmplt_count"]) + 1
+                    diag["last_tmplt"] = "MainMenu"
                     if self.home_sec is None:
                         self.home_sec = dt
                     if not self._home_ev.is_set():
@@ -747,6 +750,12 @@ class NativeSession:
                     diag["info_logs"] = True
                     diag["gui_apps"] = True
                     diag["tmplt_count"] = int(diag["tmplt_count"]) + 1
+                    for cls in ("NoCtrl", "List2", "OffScreen"):
+                        if f"for {cls}Tmplt" in line:
+                            diag["last_tmplt"] = cls
+                            break
+                    else:
+                        diag["last_tmplt"] = "other"
                 elif "Tried to stop a service (quicktranlogo) that is already stopped" in line:
                     quicktranlogo_stopped = True
                     diag["quicktranlogo"] = True
@@ -1010,6 +1019,7 @@ class NativeSession:
             f"init_gui={int(bool(d.get('init_gui')))}",
             f"disclaimer={int(bool(d.get('disclaimer')))}",
             f"tmplt={int(d.get('tmplt_count', 0))}",
+            f"last_tmplt={d.get('last_tmplt', 'none')}",
             f"info_logs={int(bool(d.get('info_logs')))}",
             f"gui_apps={int(bool(d.get('gui_apps')))}",
             f"quicktranlogo={int(bool(d.get('quicktranlogo')))}",

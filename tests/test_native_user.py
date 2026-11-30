@@ -297,6 +297,7 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 self.assertIn("init_gui=1", diag)
                 self.assertIn("disclaimer=0", diag)
                 self.assertIn("tmplt=1", diag)
+                self.assertIn("last_tmplt=NoCtrl", diag)
                 self.assertIn("info_logs=1", diag)
                 self.assertIn("auto_agree=1", diag)
                 self.assertIn("ws_error=1", diag)
@@ -313,6 +314,8 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertIn("0A8C", AUDIO_STUB_TEMPLATE)
         self.assertIn("0AF0", AUDIO_STUB_TEMPLATE)
         self.assertIn("0ACE", AUDIO_STUB_TEMPLATE)
+        self.assertIn("/bin/busybox sleep 2", AUDIO_STUB_TEMPLATE)
+        self.assertNotIn("usleep 1000000", AUDIO_STUB_TEMPLATE)
 
         # Verify the embedded awk predicate on synthetic /proc/net/tcp tables
         awk_prog = AUDIO_STUB_TEMPLATE.split("/bin/busybox awk '", 1)[1].split("' /proc/net/tcp", 1)[0]
