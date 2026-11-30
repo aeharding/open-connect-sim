@@ -652,23 +652,49 @@ class NativeSession:
         client = NativeControlClient(self.ctrl_sock, timeout=5.0)
 
         def on_disclaimer() -> None:
-            time.sleep(0.5)
-            if self._stop_ev.is_set() or self._boot_gen != boot_gen or self._home_ev.is_set():
-                return
-            try:
-                client.tap(400, 415)
-                print(f"[+{time.monotonic() - self._t0:.2f}s] Auto-accepted Disclaimer (tap 400, 415)", flush=True)
-            except Exception as e:
-                if self.cfg.verbose:
-                    print(f"[warn] auto-agree tap failed: {e}", file=sys.stderr, flush=True)
+            for attempt in range(3):
+                wait_s = 0.5 if attempt == 0 else 4.0
+                if self._stop_ev.wait(timeout=wait_s):
+                    return
+                if (
+                    self._boot_gen != boot_gen
+                    or self._home_ev.is_set()
+                    or diag.get("last_tmplt") != "Dialog3"
+                ):
+                    return
+                try:
+                    client.tap(400, 415)
+                    suffix = "" if attempt == 0 else f" (retry {attempt})"
+                    print(
+                        f"[+{time.monotonic() - self._t0:.2f}s] Auto-accepted Disclaimer (tap 400, 415){suffix}",
+                        flush=True,
+                    )
+                except Exception as e:
+                    if self.cfg.verbose:
+                        print(f"[warn] auto-agree tap failed: {e}", file=sys.stderr, flush=True)
 
         def on_quicktranlogo_home_fallback(delay_sec: float) -> None:
             # When Info-level syslog is suppressed (e.g. Open Connect base=1 startup
             # optimizations), GuiFramework's MainMenuTmplt1 Info line is silenced.
             # Require BOTH syssettingsApp's Warn "Update clock time:" AND SM's Warn
-            # quicktranlogo stop in either order before marking Home Screen ready,
-            # and never fire on auto_agree=True or Info-logging boots.
-            time.sleep(delay_sec)
+            # quicktranlogo stop in either order, plus cmu-tranlogo-stub.sh completion
+            # (bounded 15s), before marking Home Screen ready, and never fire on
+            # auto_agree=True or Info-logging boots.
+            tranlogo_done = self.guest_tmp / ".cmu-tranlogo-done"
+            wait_deadline = time.monotonic() + 15.0
+            while time.monotonic() < wait_deadline and not tranlogo_done.is_file():
+                if (
+                    self._stop_ev.is_set()
+                    or self._boot_gen != boot_gen
+                    or self._home_ev.is_set()
+                    or auto_agree
+                    or info_logs_seen
+                ):
+                    return
+                if self._stop_ev.wait(timeout=0.2):
+                    return
+            if self._stop_ev.wait(timeout=delay_sec):
+                return
             if (
                 self._stop_ev.is_set()
                 or self._boot_gen != boot_gen
@@ -770,7 +796,7 @@ class NativeSession:
                 elif "Tried to stop a service (quicktranlogo) that is already stopped" in line:
                     quicktranlogo_stopped = True
                     diag["quicktranlogo"] = True
-                    maybe_arm_fallback(1.8)
+                    maybe_arm_fallback(2.5)
                 elif "Websocket Closed Error" in line or "retry limit reached" in line:
                     diag["ws_error"] = True
                     print(f"[+{dt:.2f}s] GUI WebSocket error observed", flush=True)
@@ -1034,6 +1060,7 @@ class NativeSession:
             f"info_logs={int(bool(d.get('info_logs')))}",
             f"gui_apps={int(bool(d.get('gui_apps')))}",
             f"quicktranlogo={int(bool(d.get('quicktranlogo')))}",
+            f"tranlogo_done={int((self.guest_tmp / '.cmu-tranlogo-done').is_file())}",
             f"auto_agree={int(bool(d.get('auto_agree')))}",
             f"ws_error={int(bool(d.get('ws_error')))}",
             f"sm_restarts={int(d.get('sm_restarts', 0))}",

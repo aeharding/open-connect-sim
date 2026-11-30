@@ -167,7 +167,20 @@ exec /bin/busybox sleep 999999
 """
 
 TRANLOGO_STUB_TEMPLATE = """#!/bin/sh
+/bin/busybox mkdir -p /var/run
+/bin/busybox rm -f /tmp/.cmu-tranlogo-done
 : > /var/run/tranlogo_ready_flag
+# Wait for Service Manager to observe and unlink ready_flag (marking tranlogo
+# STARTED and delivering TranLogo_Start_cb to jciMMUI), then hold briefly so
+# jciMMUI settles in IntroAnimation before receiving TranLogo_Stop_cb on exit.
+i=0
+while [ $i -lt 25 ] && [ -e /var/run/tranlogo_ready_flag ]; do
+    /bin/busybox usleep 200000
+    i=$((i + 1))
+done
+/bin/busybox sleep 2
+: > /tmp/.cmu-tranlogo-done
+exit 0
 """
 
 
@@ -282,12 +295,13 @@ def build_lean_sm_conf(oem_sm_xml: str, opera_settle_sec: int = 2) -> str:
         elif name in ("jciBLMSettings", "jciAppsdk", "jciDbapi", "jciBLMTIME"):
             el.set("retry_count", "10")
         elif name == "tranlogo":
-            el.set("path", "/bin/true")
+            el.set("path", "/opt/cmu-lab-gl/bin/cmu-tranlogo-stub.sh")
             el.set("args", "")
             el.set("autorun", "no")
+            el.set("retry_count", "0")
             el.set("exit_allowed", "yes")
-            el.set("started_after_exit_allowed", "yes")
-            el.attrib.pop("ready_flag", None)
+            el.set("started_after_exit_allowed", "no")
+            el.set("ready_flag", "/var/run/tranlogo_ready_flag")
             continue
         if name not in keep:
             el.set("autorun", "no")

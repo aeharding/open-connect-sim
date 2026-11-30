@@ -117,6 +117,8 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertIn("--lvds_timeout=300", svcs["system_mazda_my14"].get("args", ""))
 
     def test_build_native_sm_conf_preserves_open_connect_settings_and_tranlogo(self) -> None:
+        import xml.etree.ElementTree as ET
+
         sm_with_oc = SAMPLE_SM_XML.replace(
             "</services>",
             '    <service type="process" name="tranlogo" path="/jci/gui/tranlogo" ready_flag="/var/run/tranlogo_ready_flag" autorun="no"/>\n'
@@ -134,9 +136,15 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertIn('value="jciMMUI"', xml_out)
         self.assertNotIn('value="stage_3"', xml_out)
         self.assertNotIn('value="stage_navi"', xml_out)
-        self.assertIn('name="tranlogo"', xml_out)
-        self.assertIn('path="/bin/true"', xml_out)
-        self.assertNotIn('ready_flag="/var/run/tranlogo_ready_flag"', xml_out)
+        svcs = {el.attrib["name"]: el.attrib for el in ET.fromstring(xml_out).findall(".//service")}
+        self.assertIn("tranlogo", svcs)
+        tl = svcs["tranlogo"]
+        self.assertEqual(tl.get("path"), "/opt/cmu-lab-gl/bin/cmu-tranlogo-stub.sh")
+        self.assertEqual(tl.get("ready_flag"), "/var/run/tranlogo_ready_flag")
+        self.assertEqual(tl.get("started_after_exit_allowed"), "no")
+        self.assertEqual(tl.get("exit_allowed"), "yes")
+        self.assertEqual(tl.get("autorun"), "no")
+        self.assertEqual(tl.get("retry_count"), "0")
 
     def test_build_bwrap_cmd_preserves_oem_sm_conf_and_sets_emu_env(self) -> None:
         from cmu_sim.native_user import NativeConfig, NativeSession
@@ -231,9 +239,14 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 time.sleep(2.1)
                 self.assertFalse(runner._home_ev.is_set())
 
-                # Once Update clock time arrives on Warn-only boot, latched quicktranlogo arms fallback
+                # Once Update clock time arrives on Warn-only boot, fallback waits for
+                # cmu-tranlogo-stub.sh to finish (.cmu-tranlogo-done) + settle delay.
                 sock.sendto(b"<12>GUI_SYSSETTINGS: Update clock time: 0 : 19", str(runner.log_sock))
-                self.assertTrue(runner._home_ev.wait(timeout=5.0))
+                time.sleep(1.5)
+                self.assertFalse(runner._home_ev.is_set())
+
+                (runner.guest_tmp / ".cmu-tranlogo-done").write_text("")
+                self.assertTrue(runner._home_ev.wait(timeout=5.5))
                 sock.close()
             finally:
                 runner.stop()
@@ -299,9 +312,12 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
                 self.assertIn("tmplt=1", diag)
                 self.assertIn("last_tmplt=NoCtrl", diag)
                 self.assertIn("info_logs=1", diag)
+                self.assertIn("tranlogo_done=0", diag)
                 self.assertIn("auto_agree=1", diag)
                 self.assertIn("ws_error=1", diag)
                 self.assertIn("sm_restarts=1", diag)
+                (runner.guest_tmp / ".cmu-tranlogo-done").write_text("")
+                self.assertIn("tranlogo_done=1", runner._format_boot_timeout_diag())
             finally:
                 runner.stop()
 
@@ -393,6 +409,17 @@ class TestNativeUserAndUpExtract(unittest.TestCase):
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         r_wait = subprocess.run(["awk", awk_prog], input=not_ready_tcp, text=True, capture_output=True)
         self.assertNotEqual(r_wait.returncode, 0)
+
+    def test_tranlogo_stub_template_syntax_and_contract(self) -> None:
+        from cmu_sim.overlay import TRANLOGO_STUB_TEMPLATE
+
+        r_sh = subprocess.run(["sh", "-n"], input=TRANLOGO_STUB_TEMPLATE, text=True, capture_output=True)
+        self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+        self.assertIn("/var/run/tranlogo_ready_flag", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("/bin/busybox usleep 200000", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("/bin/busybox sleep 2", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("/tmp/.cmu-tranlogo-done", TRANLOGO_STUB_TEMPLATE)
+        self.assertIn("exit 0", TRANLOGO_STUB_TEMPLATE)
 
     def test_patch_dbus_conf_strips_user_and_tcp_listen(self) -> None:
         raw = (
